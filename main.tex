@@ -1,0 +1,770 @@
+
+\documentclass[twocolumn]{aa}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{amsmath,amssymb}
+\usepackage{bm}
+\usepackage{mathrsfs}
+\usepackage[varg]{txfonts}
+\usepackage[normalem]{ulem}
+\usepackage{algorithm}
+\usepackage[noend]{algpseudocode}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue,urlcolor=cyan,citecolor=blue,
+  pdftitle={A differentiable non-LTE radiative transfer code for GPUs},
+  pdfauthor={M. Kriginsky, J. de la Cruz Rodr\'iguez, J. Leenaarts, A. Pastor Yabar}}
+\newcommand{\dd}{\mathrm{d}}
+\newcommand{\trans}{\mathsf{T}}
+
+
+\begin{document}
+\title{A differentiable non-LTE radiative transfer code for graphics processing units}
+\subtitle{Fast synthesis, analytical response functions and three-dimensional inversions}
+\author{M. Kriginsky\inst{1}, J. de la Cruz Rodr\'\i guez\inst{1}, J. Leenaarts\inst{1}, A. Pastor Yabar\inst{1}}
+\authorrunning{M. Kriginsky et al.}
+\titlerunning{A differentiable non-LTE radiative transfer code for GPUs}
+\institute{Institute for Solar Physics, Dept. of Astronomy, Stockholm University, AlbaNova University Centre, 106 91, Stockholm, Sweden}
+\date{Received ; accepted }
+\abstract
+{%
+The interpretation of chromospheric observations is challenging because these diagnostics usually form under non-Local Thermodynamical Equilibrium (NLTE) conditions. Therefore, there is no direct relation between the observed intensities and the underlying physical state of the chromospheric plasma. NLTE inversion methods allow reconstructing the physical parameters of a model atmosphere by performing a non-linear least squares fit of the observed data. However, the computational cost associated with these methods has been very large, which severely limits the amount of data that we can afford to process.}
+{%
+We aim to develop a very fast and fully differentiable non-LTE synthesis code that accelerates the inversion of chromospheric datasets. The final goal is to be able to afford NLTE inversions of full field-of-view time-series. We also aim to invert whole fields of view into a single three-dimensional model atmosphere.
+}
+{We present a 1.5D non-LTE radiative transfer code for graphics processing units (GPUs) that solves the multi-atom non-LTE problem including partial redistribution effects of scattered photons (PRD) for many columns in parallel and synthesises the emerging full-Stokes vector. The resulting response functions are exact derivatives of the converged non-LTE state. We test its accuracy and speed on a radiative 3D magnetohydrodynamic simulation.}
+{We have inverted synthetic full-Stokes observations that were calculated from a 3D MHD simulation in NLTE. The code converges the atomic populations of multi-atom NLTE PRD problems in tens to hundreds of milliseconds per column on a single GPU. The inverted model atmosphere recovers the thermal structure of the photosphere, the location of the hot chromospheric structures, the geometric height scale and the network magnetic field with its canopy, including the azimuth of the chromospheric transverse field.}
+{The code inverts the polarised spectra of a whole field of view into a single three-dimensional model atmosphere and opens the way to coherent three-dimensional models of the solar chromosphere inferred from observations.}
+
+\keywords{radiative transfer -- polarization -- line: formation -- methods: numerical -- Sun: chromosphere -- techniques: spectroscopic}
+\maketitle
+\raggedbottom
+
+\section{Introduction}\label{sec:intro}
+In the solar spectrum there are very few diagnostics that have enough opacity to sample the chromosphere. Most of these diagnostics originate from bound-bound (B-B) and bound-free (B-F) atomic transitions, although there are wavelengths where the background continuum samples the chromosphere (for example at mm-wavelengths). Many chromospheric spectral lines have extended damping wings that sample the photosphere, and a Gaussian core that samples the chromosphere: \ion{Ca}{ii} H, K and the infrared triplet, the \ion{Mg}{i}~b lines, the \ion{Mg}{ii} h and k, H$\alpha$, the hydrogen Lyman lines, and the \ion{Na}{i} D lines. The \ion{He}{i} D$_{3}$ and 10830\,\AA\ lines are notable exceptions, where the entire line samples the chromosphere.
+
+
+
+These lines have therefore become the main source of information on the temperature, velocity and magnetic field of the chromosphere, which can be inferred by fitting synthetic spectra from a guessed model atmosphere to the observed ones, a procedure known as inversion \citep{RuizCobo1992,SocasNavarro2000,delaCruzvanNoort2017,2026arXiv261122377M}. Non-LTE inversions of chromospheric lines have been used to infer the temperature, velocity and magnetic field of plage and fibrils \citep{delaCruz2016Mg,Pietrow2020,Kianfar2020,daSilvaSantos2020,2024ApJ...975..110L}, the heating of the chromosphere during flux emergence \citep{Leenaarts2018} and the radiative losses in plage \citep{Morosin2022}, and chromospheric observations have been used to map the magnetic field of whole active regions \citep{Vissers2022}.
+
+However, due to their NLTE formation, these lines pose a major computational challenge to model. In the photosphere, the collisional rates are large enough for the level populations to be set by the local temperature and density through the Saha-Boltzmann equations (LTE). 
+In the chromosphere the density is several orders of magnitude lower than in the photosphere, and therefore, the radiative rates become important or dominant in the rate equations, introducing a non-local dependence that is regulated by the radiation field. As a result, the populations depend on the radiation field, which in turn depends on the populations at all other heights, and both need to be self-consistently calculated in what is known as the non-LTE problem \citep{Mihalas1978,HubenyMihalas2014}. In strong resonance lines, an additional complication arises. An atom that absorbs a photon in the line wing usually re-emits it, in its own rest frame, at nearly the same frequency unless a collision takes place before the emission, so that the emission profile differs from the absorption profile and depends on the properties of the radiation field. This effect, known as partial frequency redistribution of scattered photons \citep[PRD; see, e.g., ][]{Hummer1962}, must be included to model the \ion{H}{i} Ly$\alpha$ and Ly$\beta$, \ion{Ca}{ii} H and K, \ion{Mg}{ii} h and k and, to a lesser extent, \ion{Na}{i} D and other resonance lines \citep{MilkeyMihalas1974,Shine1975,UitenbroekBruls1992,HubenyLites1995,Uitenbroek2002,Leenaarts2012}, and it adds the emission profile at every frequency, direction and height to the unknowns of the problem \citep{Uitenbroek2001}.
+
+The non-LTE problem is commonly solved with multi-level accelerated $\Lambda$-iteration \citep{RybickiHummer1991,RybickiHummer1992}, which requires between tens and hundreds of formal solutions of the radiative transfer equation for all frequencies and directions (more when PRD effects are included) to achieve convergence. In an inversion, this calculation has to be repeated for every trial atmosphere, and the response of the spectrum to every free parameter has to be computed as well. The STiC \citep{delaCruz2019} and NICOLE \citep{SocasNavarro2015} codes obtain these responses with one additional non-LTE solution per free parameter, while DeSIRe \citep{RuizCobo2022} and a recent version of FIRTEZ-dz \citep{PastorYabar2019} compute them with fixed departure coefficients \citep{SocasNavarro1998,SocasNavarro2000}, and SNAPI \citep{MilicvanNoort2017,MilicvanNoort2018} computes them analytically under the simplifying assumption of complete redistribution of scattered photons (CRD). Consequently, a non-LTE inversion takes of the order of minutes of CPU time per pixel, which is orders of magnitude more than an LTE or Milne--Eddington inversion.
+
+This cost becomes a serious limitation to analyze even a small fraction of all the data that current instruments provide. Imaging spectropolarimeters, such as CRISP and CHROMIS \citep{Scharmer2008,2026A&A...705A..55S} at the Swedish 1-m Solar Telescope \citep{Scharmer2003}, and the instruments of the Daniel K. Inouye Solar Telescope \citep{Rimmele2020} record chromospheric lines over fields of view of about $10^6$ pixels with cadences between a few seconds and tens of seconds. At minutes per pixel, the inversion of a single such field of view requires $10^4$--$10^5$ CPU hours, and that of a time series correspondingly more. In practice, non-LTE inversions are therefore restricted to small fields of view, single time steps or selected pixels, often with reduced model atoms or simplified treatments of PRD.
+
+Several studies have advocated for the usage of machine learning in order to reduce this cost. Neural networks have been trained to predict non-LTE populations or departure coefficients from the model atmosphere \citep{ChappellPereira2022,VicenteArevalo2022}, to infer atmospheres directly from the observed spectra \citep{AsensioRamosDiazBaso2019,MilicGafeira2020,Osborne2019}, to provide posterior distributions of the atmospheric parameters \citep{DiazBaso2022,2025A&A...703A..55A} and to supply initial atmospheres for conventional inversions \citep{Gafeira2021}. For more information, \citet{AsensioRamos2023} review these developments. 
+
+Physics-informed neural networks \citep[PINNs;][]{Raissi2019} are a different class, trained with the residuals of the governing equations. In solar physics, their usability with inversions has been assessed with a regularized/spatially-coupled weak-field-approximation and Milne--Eddington inversions \citep{2025A&A...693A.170D,2025ApJ...985L...7J}. Additionally, PINNs  have been used to infer the magnetic field alone, with the force-free and divergence-free conditions as constraints, to extrapolate photospheric vector magnetograms into the corona \citep{Jarolim2023} and to combine measurements of the magnetic field at several heights \citep{Jarolim2024}. Once trained, these networks are evaluated in milliseconds.
+
+Neural networks that model spectra learn from a training sample, usually atmospheres from numerical simulations labelled with populations or spectra computed with a conventional non-LTE code. Their accuracy therefore depends on how well the training set represents the atmospheres to which they are applied, their predictions are not required to satisfy the equations of line formation, and the labels themselves require the calculations that the networks are meant to accelerate.
+
+Some of these limitations can be mitigated by including the equations of line formation in the training, as PINNs do with their governing equations. A loss term built from the residual of the statistical equilibrium equations, with the radiation field obtained from a formal solution, measures how far the predicted populations are from the non-LTE solution of a given atmosphere without the need for a precomputed label. Such a term only requires the formal solution, the rate equations and their analytical derivatives with respect to the predicted populations. Other applications have stronger requirements. Training a network that infers atmospheres from spectra through the forward model, or carrying out gradient-based inversions, requires the derivatives of the converged non-LTE spectrum with respect to the atmosphere, that is, the response functions. Several existing tools address part of these needs. Lightweaver \citep{OsborneMilic2021} provides a flexible non-LTE framework in Python, GPUs have been used for Milne--Eddington inversions \citep{HarkerMighell2012} and multidimensional non-LTE synthesis \citep{OsborneSannikov2025}, and analytical non-LTE response functions have been derived both in complete \citep{MilicvanNoort2017} and in partial frequency redistribution \citep{KriginskyPRD}.
+
+In this paper, we present a 1.5D non-LTE radiative transfer code for graphics processing units (GPUs) that combines these elements. The code solves multi-atom non-LTE problems including PRD simulataneously for many columns with an Anderson iteration preconditioned with the full non-local $\Lambda$ operator, and a damped Newton iteration where this fails, and it synthesises the full Stokes vector. The response functions of the emergent spectrum are computed analytically from the converged solution, which allows Levenberg--Marquardt (LM) inversions with exact derivatives. Since this is affordable for every pixel of a field of view, the spectra of a whole field of view can also be inverted into a single three-dimensional model atmosphere, which we demonstrate on a simulation. Inversions are not the only use of the code, since the solver, the residuals and the response functions can be combined in other ways, for instance in studies of line formation or in the estimation of the uncertainties of inferred parameters. The equations solved by the code are presented in Sect.~\ref{sec:equations}, the solver in Sect.~\ref{sec:forward} and the computation of the response functions in Sect.~\ref{sec:derivatives}. Section~\ref{sec:benchmarks} presents tests of accuracy and performance and the inversion of a field of view into a three-dimensional atmosphere. Concluding remarks are given in Sect.~\ref{sec:discussion}.
+
+\section{The non-LTE problem}\label{sec:equations}
+
+\subsection{Radiative transfer}
+The specific intensity $I_\nu(\boldsymbol\Omega)$ is the energy per unit time, area, frequency and solid angle carried by photons of frequency $\nu$ in the direction of the unit vector $\boldsymbol\Omega$. Along a ray it changes by absorption and emission,
+\begin{equation}
+ \frac{\dd I_\nu}{\dd\tau_\nu}=I_\nu-S_\nu,\qquad
+ S_\nu=\frac{\eta_\nu}{\chi_\nu},\qquad
+ J_\nu=\frac{1}{4\pi}\int_{4\pi} I_\nu(\boldsymbol\Omega)\,\dd\Omega .
+ \label{eq:transfer}
+\end{equation}
+Here $\chi_\nu$ is the extinction coefficient (absorption plus scattering per unit length), $\eta_\nu$ the emissivity, and the optical depth $\tau_\nu$ is the extinction coefficient integrated along the ray, increasing opposite to the direction of propagation. The source function $S_\nu$ is the ratio of emission to extinction, and the mean intensity $J_\nu$ is the intensity averaged over all directions. Given $\chi_\nu$ and $\eta_\nu$ at all depths, integrating Eq.~\eqref{eq:transfer} along each ray is called a formal solution. In 1.5D each column of a three-dimensional atmosphere is treated as a plane-parallel atmosphere, so that a column can be solved without reference to its neighbours.
+
+\subsection{Statistical equilibrium}
+Let $n_i$ be the number of atoms or ions per unit volume in level $i$ of an element. Atoms leave and enter each level by radiative transitions (absorption, spontaneous and stimulated emission, photoionisation and recombination) and by collisions with electrons and hydrogen atoms. In a steady state the flows into and out of every level balance, and the element is conserved,
+\begin{equation}
+ \sum_{j\ne i}\bigl(n_jP_{ji}-n_iP_{ij}\bigr)=0,
+ \qquad \sum_i n_i=N_{\rm elem},
+ \label{eq:se}
+\end{equation}
+where $P_{ij}$ is the total rate per particle from level $i$ to level $j$, the sum of a radiative part $R_{ij}$ and a collisional part $C_{ij}$, and $N_{\rm elem}$ is the total number density of the element. The collisional rates depend only on the local temperature and densities. The radiative rates are integrals of the radiation field over the line or continuum. For a bound-bound transition between a lower level $i$ and an upper level $j$, we define, following \citet{RybickiHummer1992},
+\begin{equation}
+ V_{ij}=\frac{h\nu}{4\pi}B_{ij}\phi_{ij},\qquad V_{ji}=\frac{h\nu}{4\pi}B_{ji}\psi_{ij},\qquad U_{ji}=\frac{h\nu}{4\pi}A_{ji}\psi_{ij},
+ \label{eq:coef_bb}
+\end{equation}
+with the absorption and emission profiles $\phi_{ij}$ and $\psi_{ij}$ and the Einstein coefficients, and for a bound-free transition
+\begin{equation}
+ V_{ij}=\alpha_{ij},\qquad V_{ji}=\frac{n_i^*}{n_j^*}\,e^{-h\nu/k_{\rm B}T}\alpha_{ij},\qquad U_{ji}=\frac{2h\nu^3}{c^2}V_{ji},
+ \label{eq:coef_bf}
+\end{equation}
+with the photoionisation cross-section $\alpha_{ij}$ and the LTE populations $n^*$. The radiative rates are
+\begin{equation}
+ R_{ij}=\oint\!\dd\Omega\int\!\frac{V_{ij}I_\nu}{h\nu}\,\dd\nu ,\qquad
+ R_{ji}=\oint\!\dd\Omega\int\!\frac{U_{ji}+V_{ji}I_\nu}{h\nu}\,\dd\nu ,
+ \label{eq:rate}
+\end{equation}
+and the extinction coefficient and emissivity, including the background $\chi^{\rm bg}_\nu$ and $\eta^{\rm bg}_\nu$ (Sect.~\ref{sec:atmosphere}), are
+\begin{equation}
+ \chi_\nu=\chi_\nu^{\rm bg}+\sum_{i<j}\bigl(n_iV_{ij}-n_jV_{ji}\bigr),\qquad
+ \eta_\nu=\eta_\nu^{\rm bg}+\sum_{i<j}n_jU_{ji}.
+ \label{eq:opac}
+\end{equation}
+The radiative rates therefore couple Eq.~\eqref{eq:se} to Eq.~\eqref{eq:transfer}. If all rates were collisional, Eq.~\eqref{eq:se} would give the LTE populations. Several atoms can be active at once, in which case overlapping transitions couple them through their common radiation field \citep{RybickiHummer1992}.
+
+\subsection{Line opacity, emissivity and partial redistribution}\label{sec:lines}
+In complete redistribution (CRD) the frequency of an emitted photon is uncorrelated with that of the absorbed photon, and the emission profile equals the absorption profile. In strong resonance lines, the correlation between absorbed and emitted frequency described in Sect.~\ref{sec:intro} is given by the redistribution function $R_{\rm II}$ \citep{Hummer1962}. We describe it by the ratio $\rho_{\ell u}$ of the emission profile to the absorption profile in the gas frame, which is given by \citep[see, e.g., ][]{Uitenbroek2001,Leenaarts2012}:
+\begin{equation}
+ \rho_{\ell u}(\nu)=1+
+  \frac{n_\ell B_{\ell u}}{n_u D_u}
+       \left[\widetilde J_{\ell u}(\nu)-\overline J_{\ell u}\right],
+ \qquad D_u=\sum_{j\ne u}P_{uj}+C_u^{\rm el}.
+ \label{eq:prd}
+\end{equation}
+Here $\widetilde J_{\ell u}(\nu)$ is the mean intensity of the absorbed photons that are re-emitted at $\nu$, weighted with $R_{\rm II}$, and $\overline J_{\ell u}$ the mean intensity averaged over the absorption profile. The term in brackets vanishes when the radiation field is constant across the line, and a ratio of unity corresponds to CRD. The rate $D_u$ is the total rate at which atoms leave level $u$, including elastic collisions at the rate $C_u^{\rm el}$, so that frequent collisions drive $\rho$ towards unity. Because $\rho$ depends on the radiation field, it is a further unknown of the problem. The code provides the angle-averaged treatment, the hybrid treatment of \citet{Leenaarts2012}, in which $\rho$ is computed in the frame of the gas and shifted to the observer's frame along each ray, and the angle-dependent treatment. All calculations in this paper use the hybrid treatment.
+
+\subsection{Polarisation}\label{sec:polarisation}
+In the presence of a magnetic field the Zeeman effect splits each line into components with different polarisation. The code computes the emergent Stokes vector $(I,Q,U,V)$ by solving the polarised transfer equation, in which absorption, dichroism and magneto-optical (Faraday) effects are described by a $4\times4$ propagation matrix built from the Zeeman components of each line. The atomic sublevels are assumed to be equally populated (no atomic polarisation), so that the populations are obtained from the unpolarised problem of Sects.~2.1--2.3 and the field enters only the final, polarised formal solution. The polarised formal solution uses the DELO-B\'ezier method \citep{delaCruzPiskunov2013}.
+
+\subsection{Model atmosphere, equation of state and opacities}\label{sec:atmosphere}
+A column is described on a fixed grid of depths by the temperature $T$, the line-of-sight velocity $v_{\rm los}$, the microturbulent velocity $v_{\rm t}$ and the magnetic field vector $\boldsymbol B$. The electron density $n_{\rm e}$ and total hydrogen density $n_{\rm H}$ are either prescribed or follow from hydrostatic equilibrium. The natural depth coordinate for hydrostatic atmospheres is the column mass $\xi$, the mass per unit area above a layer. On a grid in $\xi$ the gas pressure $P_{\rm gas}$, mass density $\rho_{\rm gas}$ and geometric height $z$ (increasing upwards) obey
+\begin{equation}
+ P_{\rm gas}=g \xi,\qquad \frac{\dd z}{\dd \xi}=-\frac{1}{\rho_{\rm gas}} ,
+ \label{eq:hse}
+\end{equation}
+with surface gravity $g$. The pressure at each layer is therefore fixed by the grid. Grids in height and in optical depth at 500\,nm, with or without hydrostatic equilibrium, are also supported.
+
+The electron density and the densities of all atoms, ions and molecules follow from the temperature and the gas pressure, and the background opacity includes the continuum processes of hydrogen, H$^-$, molecules and passive atoms, scattering and passive lines. The tests in this paper use an eleven-level \ion{Mg}{ii} atom (ten levels of \ion{Mg}{ii} and the ground state of \ion{Mg}{iii}) with the h and k lines in PRD and the subordinate lines in complete redistribution, and a six-level \ion{Ca}{ii} atom (five levels of \ion{Ca}{ii} and the ground state of \ion{Ca}{iii}) with H and K in PRD and the infrared triplet in complete redistribution.
+
+\section{The forward solver}\label{sec:forward}
+The forward NLTE solver finds, for each column, the level populations, the ratios of the emission and absorption profiles of the PRD lines and the mean intensity entering the continuum scattering emissivity that simultaneously satisfy Eqs.~\eqref{eq:transfer}--\eqref{eq:prd}. In this section, we first define these unknowns and the residual that measures the distance of an estimate from the solution (Sect.~\ref{sec:map}), followed by the linearisation of the statistical equilibrium equations with respect to the populations (Sect.~\ref{sec:block}). This linearisation is used by the two iterative methods of the solver, the Anderson iteration, which solves most columns (Sect.~\ref{sec:anderson}), and the damped Newton iteration, which solves the columns in which the Anderson iteration fails (Sect.~\ref{sec:newton}).
+
+\subsection{Unknowns and residual}\label{sec:map}
+The unknowns of a column are collected in the vector
+\begin{equation}
+ \boldsymbol x=\bigl(\ln\boldsymbol n,\;\ln\boldsymbol\rho,\;\ln\boldsymbol J^{\rm sc}\bigr),
+ \label{eq:state}
+\end{equation}
+which contains the logarithms of the populations of all levels of the active atoms at all depths, of the profile ratios of the PRD lines at all frequencies, directions and depths, and of the mean intensity $J^{\rm sc}$ at the frequencies at which continuum scattering contributes to the source function. The use of logarithms ensures that these quantities remain positive and that errors are measured in relative terms, which is convenient given that the populations of different levels can differ by many orders of magnitude.
+
+Each iteration follows the same sequence of steps as in other non-LTE codes:
+\begin{enumerate}
+\item The line opacities and emissivities (Eq.~\ref{eq:opac}) are computed from the current populations $\boldsymbol n^{\rm old}$ and profile ratios $\boldsymbol\rho^{\rm old}$ and added to the background opacity and emissivity, with the continuum scattering emissivity computed from the current $J^{\rm sc,old}$. 
+\item The radiative transfer equation is then solved for all frequencies and directions, using the cubic B\'ezier short-characteristics method \citep{delaCruzPiskunov2013,delaCruz2019} when the opacity depends on direction through Doppler shifts and the method of \citet{Feautrier1964} otherwise, with no incident radiation at the upper boundary and the diffusion approximation at the lower boundary. 
+\item The resulting intensities are used to compute the radiative rates, which, together with the collisional rates, define the statistical equilibrium equations at each depth. 
+\item These equations are solved for the new populations $\boldsymbol n^{\rm new}$ using the level-elimination method of \citet{Grassmann1985}, which only involves sums, products and quotients of positive numbers and therefore retains its accuracy even when the populations differ by tens of orders of magnitude. 
+\item Finally, the new profile ratios $\boldsymbol\rho^{\rm new}$ are obtained from Eq.~\eqref{eq:prd} using the same intensities and the new populations, and the new mean intensity $\boldsymbol J^{\rm sc,new}$ from the angle average of the intensity. We denote by $\boldsymbol G(\boldsymbol x;\boldsymbol p)$ the result of applying one such iteration to the estimate $\boldsymbol x$ for the atmosphere $\boldsymbol p$.
+\end{enumerate}
+The residual is the change that one iteration makes to the estimate,
+\begin{equation}
+ \boldsymbol F(\boldsymbol x;\boldsymbol p)=\boldsymbol G(\boldsymbol x;\boldsymbol p)-\boldsymbol x
+ =\Bigl(\ln\frac{\boldsymbol n^{\rm new}}{\boldsymbol n^{\rm old}},\;\ln\frac{\boldsymbol\rho^{\rm new}}{\boldsymbol\rho^{\rm old}},\;\ln\frac{\boldsymbol J^{\rm sc,new}}{\boldsymbol J^{\rm sc,old}}\Bigr),
+ \label{eq:residual}
+\end{equation}
+which gives the relative change of each unknown in one iteration. The solution $\boldsymbol x^*$ is the estimate that an iteration leaves unchanged,
+\begin{equation}
+ \boldsymbol F(\boldsymbol x^*;\boldsymbol p)=0 .
+ \label{eq:solution}
+\end{equation}
+Both methods described below are based on evaluations of $\boldsymbol F$ and only differ in how these evaluations are used to obtain the next estimate.
+
+The repeated application of $\boldsymbol G$ corresponds to $\Lambda$-iteration. In an optically thick line, most of the photons absorbed at a given depth were emitted in its vicinity, so the populations at that depth are largely determined by their own values in the previous iteration, and each iteration only removes a small fraction of the error. For a line with a photon destruction probability $\varepsilon$, each iteration removes only a fraction of about $\varepsilon$ of the error, and in chromospheric resonance lines $\varepsilon$ is $10^{-4}$ or smaller.
+Existing codes accelerate this iteration with an approximate $\Lambda$ operator \citep{RybickiHummer1991,RybickiHummer1992} and update the profile ratios of the PRD lines in a separate loop between the updates of the populations \citep{Uitenbroek2001}. We instead solve for all unknowns of Eq.~\eqref{eq:state} at once. Newton's method is the standard choice for such a nonlinear system, but its Jacobian couples all unknowns at all depths and is expensive to form. The Anderson iteration (Sect.~\ref{sec:anderson}) needs only evaluations of $\boldsymbol F$ and the linearisation in the populations of Sect.~\ref{sec:block}, and the damped Newton iteration is used only where it fails.
+
+\subsection{Linearisation in the populations}\label{sec:block}
+In Newton's method, the correction $\boldsymbol d$ to the estimate is the solution of
+\begin{equation}
+ \mathbf J\boldsymbol d=-\boldsymbol F,\qquad \mathbf J=\frac{\partial\boldsymbol F}{\partial\boldsymbol x},
+ \label{eq:newton}
+\end{equation}
+where $\mathbf J$ is the Jacobian of the residual, an approach that is known as complete linearisation when applied to stellar atmospheres \citep{1985JCoPh..59...56S,2024A&A...690A..12A}. The slow convergence of $\Lambda$-iteration originates in the part of $\mathbf J$ that describes how the new populations depend, through the radiation field, on the old populations at all depths. We compute this part, the block $\mathbf J_{\rm pp}$ of $\mathbf J$ that relates the populations to themselves, explicitly, with the full non-local $\Lambda$ operator (Appendix~\ref{app:jac}). This matrix is dense, with $N_{\rm levels}N_{\rm depths}$ rows (about 1100 for \ion{Mg}{ii} with 100 depth points), and it is factorised by LU decomposition. It is then used to build a preconditioner $\mathbf M$, equal to the negative of $\mathbf J_{\rm pp}$ for the populations and to the identity for the profile ratios and $J^{\rm sc}$, which converge quickly without it. With this choice, the preconditioned correction at the estimate $\boldsymbol x_k$ of iteration $k$,
+\begin{equation}
+ \boldsymbol r_k=\mathbf M^{-1}\boldsymbol F(\boldsymbol x_k),
+ \label{eq:precond}
+\end{equation}
+is a Newton correction for the populations that includes the radiative coupling between all depths, and a $\Lambda$-iteration step for the remaining unknowns.
+
+\subsection{Preconditioned Anderson iteration}\label{sec:anderson}
+Applying the preconditioned correction of Eq.~\eqref{eq:precond} repeatedly, that is, adding $\boldsymbol r_k$ to the estimate in every iteration, already converges much faster than $\Lambda$-iteration, but not as fast as Newton's method. The preconditioner leaves out part of the Jacobian, namely the dependence of the populations on the profile ratios, on $J^{\rm sc}$ and on the optical-depth scale, and it is computed for one estimate while the solution moves away from it. Each correction therefore removes most, but not all, of the error, and the remaining error decreases by a roughly constant factor per iteration. Including the missing terms through the full Jacobian would make every iteration much more expensive (Sect.~\ref{sec:newton}).
+
+Anderson acceleration \citep{Anderson1965} estimates the part of the Jacobian that $\mathbf M$ leaves out from the iteration itself. Every iteration produces a pair of vectors, the change of the estimate since the previous iteration and the change of the correction $\boldsymbol r$ that it caused. Together, the last few pairs show how the correction responds to changes of the estimate, which is what the missing part of the Jacobian describes. Instead of taking the current correction as it is, the method looks for the combination of the previous changes that cancels it as far as possible, and steps to the estimate at which the correction is predicted to vanish. Anderson acceleration belongs to the multisecant quasi-Newton methods \citep{FangSaad2009}, and the related method of \citet{Broyden1965} has already been applied to the multilevel non-LTE problem by \citet{Nicolas2011}.
+
+In practice, the changes of the estimate and of the correction over the last $N_{\rm mem}$ iterations are stored as the columns of the matrices $\Delta\mathbf X_k$ and $\Delta\mathbf R_k$. The weights of the combination are those that make the predicted correction smallest,
+\begin{equation}
+ \boldsymbol\gamma_k=\arg\min_{\boldsymbol\gamma}\bigl\|\boldsymbol r_k-\Delta\mathbf R_k\boldsymbol\gamma\bigr\|_2 ,
+ \label{eq:anderson_gamma}
+\end{equation}
+a small least-squares problem with one unknown per stored iteration, and the next estimate is
+\begin{equation}
+ \boldsymbol x_{k+1}=\boldsymbol x_k+\boldsymbol r_k-(\Delta\mathbf X_k+\Delta\mathbf R_k)\,\boldsymbol\gamma_k .
+ \label{eq:anderson_step}
+\end{equation}
+The first two terms are the plain preconditioned step, and the last term corrects it by the extrapolation that the previous iterations suggest. Without stored iterations the method reduces to the plain preconditioned step, and, as shown by \citet{WalkerNi2011}, for a linear problem it is essentially equivalent to GMRES \citep{SaadSchultz1986}, the standard iterative method for large linear systems. Since the least-squares problem is small, each iteration still costs a single evaluation of $\boldsymbol F$. Both methods need to know how the residual changes when the estimate changes. GMRES computes this with products of $\mathbf J$ with vectors, and has to compute it again after every Newton step. The Anderson iteration reads it from the residuals of its previous iterations, at no additional cost. On the test columns of Sect.~\ref{sec:conv}, the Anderson iteration needed about six times fewer evaluations of $\boldsymbol F$ than the damped Newton iteration alone for \ion{Ca}{ii} and about eleven times fewer for \ion{Mg}{ii}, and its computing time was shorter by factors of 1.7 and 4.8 (Table~\ref{tab:andnk}). We store the last 15 iterations and limit the largest component of each step, because with only a few stored iterations the extrapolation can suggest very large steps.
+
+\begin{table}[!t]
+\centering
+\caption{Anderson iteration and damped Newton iteration alone for the 150 test columns of Sect.~\ref{sec:conv}: mean number of evaluations of $\boldsymbol F$ per column, including products with $\mathbf J$, and wall-clock time per column on one GPU, including the preparation of the input.}
+\label{tab:andnk}
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lcccc}
+\hline\hline
+ & \multicolumn{2}{c}{Evaluations of $\boldsymbol F$} & \multicolumn{2}{c}{Time per column} \\
+ & Anderson & Newton & Anderson & Newton \\
+\hline
+\ion{Ca}{ii} & 26 & 147 & 0.14\,s & 0.24\,s \\
+\ion{Mg}{ii} & 41 & 448 & 0.24\,s & 1.14\,s \\
+\hline
+\end{tabular*}
+\end{table}
+
+\subsection{Damped Newton iteration}\label{sec:newton}
+The Anderson iteration can fail in strongly nonlinear columns, in which $\mathbf M$, computed for one estimate, soon ceases to describe the problem and the previous iterations no longer predict the response of the residual. For these columns, we use the full Jacobian $\mathbf J$. Newton's method converges rapidly close to the solution, but far from it the linear approximation can be poor, and a full Newton step can change the populations by orders of magnitude in the wrong direction. The steps therefore have to be shortened until the iteration is close to the solution, which we achieve by obtaining the step $\boldsymbol d$ from
+\begin{equation}
+ \Bigl(\frac{1}{\Delta t}\mathbf I-\mathbf J\Bigr)\boldsymbol d=\boldsymbol F .
+ \label{eq:ptc}
+\end{equation}
+The additional term $\mathbf I/\Delta t$ shortens the step. For small $\Delta t$, the step is approximately $\Delta t$ times the residual, a short step in the direction in which the estimate changes from one iteration to the next, whereas for large $\Delta t$ it tends to the Newton step. The parameter $\Delta t$ plays the role of a time step, since Eq.~\eqref{eq:ptc} is an implicit time step of an evolution in which the estimate changes at the rate $\boldsymbol F$, whose steady state is the solution, and the method is known as pseudo-transient continuation \citep{KelleyKeyes1998}. Equation~\eqref{eq:ptc} is solved iteratively with GMRES, using $\mathbf M$ as preconditioner. GMRES does not require $\mathbf J$ itself, only its products with given vectors, so that $\mathbf J$ is never formed or stored.
+
+The value of $\Delta t$ is adapted from step to step by comparing the residual after the step with the prediction of the linearisation, measured in the unknowns as in the error-oriented Newton methods of \citet{Deuflhard2004} (Appendix~\ref{app:newton}). Appendix~\ref{app:alg} lists both iterations as algorithms.
+
+\subsection{Initial estimate}\label{sec:start}
+The total cost of convergence depends on how close the initial estimate is to the solution. The solver starts from an approximate non-LTE solution in which the radiation in each transition is described by a photon escape probability and all levels are coupled through statistical equilibrium \citep{KriginskyStarter}. From this estimate, the populations of a column converge in about 50\,ms for \ion{Ca}{ii} and 175\,ms for \ion{Mg}{ii} (Table~\ref{tab:time}). Since the iteration always continues until the convergence criterion is satisfied, the initial estimate affects the cost of the calculation but not the accuracy of the result, although a poor initial estimate can lead to a non-convergence of the solver.
+
+\subsection{Implementation on GPUs}\label{sec:gpu}
+The code is written entirely in PyTorch \citep{Paszke2019}. GPUs are only efficient when they perform the same operation on large arrays of independent data, and consumer GPUs carry out double-precision operations at a small fraction of their single-precision rate (1/64 for the RTX\,5090). Both properties have determined the implementation of the code.
+
+In the 1.5D approximation the columns are independent of each other, and the code solves many of them simultaneously. All arrays have one dimension running over the columns, with frequencies, directions and depths as additional dimensions, and a fixed number of columns is processed in parallel. Every operation of the solver, whether an Anderson iteration, a product with $\mathbf J$ within GMRES or a Newton step, consists of one evaluation of $\boldsymbol F$ or of its linearisation, which have the same structure. A single evaluation for all these columns therefore advances each of them regardless of the method used for that column, and no column has to wait for the others. When a column converges, it is replaced by the next column to be solved.
+
+The residual used to decide convergence and the products with $\mathbf J$ are computed in double precision, while the LU factorisation of the preconditioner, which only needs to be approximate, is computed in single precision.
+
+The implementation of the code on GPUs and the optimisation of its performance were carried out with the help of the AI assistant Claude (Anthropic). Every part of the code was written under the constant supervision of the authors, who specified the methods, reviewed the changes and verified the results against reference solutions.
+
+\section{Response functions}\label{sec:derivatives}
+
+In an inversion, the model atmosphere is modified until the synthetic spectrum matches the observed one, which requires the response functions, that is, the derivatives of the emergent spectrum with respect to the atmospheric parameters \citep{LandiLandi1977,RuizCobo1994}. If $q_s$ is the $s$th free parameter of a column, for example the temperature at a given depth or node, its response function is
+\begin{equation}
+ \mathcal R_s(\nu)=\frac{\dd I_\nu^{\rm em}}{\dd q_s}.
+ \label{eq:rfdef}
+\end{equation}
+In non-LTE, a change of the temperature at one depth modifies the populations at all depths through the radiation field, and non-LTE response functions are therefore commonly obtained with one additional non-LTE solution per parameter. We compute them instead from the converged solution itself. Since Eq.~\eqref{eq:solution} holds for all values of the parameters, differentiating it with respect to $q_s$ gives, by the implicit-function theorem,
+\begin{equation}
+ \mathbf J^*\,\frac{\dd\boldsymbol x^*}{\dd q_s}=\boldsymbol b_s,\qquad
+ \mathbf J^*=\frac{\partial\boldsymbol F}{\partial\boldsymbol x}\Big|_{\boldsymbol x^*},\qquad
+ \boldsymbol b_s=-\frac{\partial\boldsymbol F}{\partial q_s}\Big|_{\boldsymbol x^*},
+ \label{eq:tangent}
+\end{equation}
+where $\boldsymbol b_s$ is the change of the residual when the parameter is modified at fixed populations, profile ratios and $J^{\rm sc}$, and $\mathbf J^*$ is the Jacobian of Sect.~\ref{sec:block} evaluated at the solution. 
+
+The derivatives of the populations and profile ratios thus follow from one linear system per parameter, without repeating the non-LTE iteration. The derivation for PRD is given in \citet{KriginskyPRD}, whose treatment of continuum scattering we follow. The systems of all parameters of a column are solved together with preconditioned GMRES, at a cost of a small number of linearised formal solutions per parameter, that is, per quantity and depth point. The response functions of the emergent Stokes vector then follow by differentiating the formal solution, and every quantity in the code is computed together with its analytical derivative. The magnetic field does not affect the populations in our field-free implementation, so its response functions only require the polarised formal solution.
+
+\section{Application to a Bifrost simulation}\label{sec:benchmarks}
+Our code was validated with an inversion of synthetic spectra originating from snapshot 385 of the enhanced-network 3D rMHD simulation of \citet{Carlsson2016}. That way, we had a ground-truth to compare to. The calculations were performed on NVIDIA RTX\,5090 GPUs.
+
+\subsection{Convergence and computing time}\label{sec:conv}
+All results of this subsection are for a tolerance of $10^{-4}$ in the logarithm of the populations, and all iterations start from the approximate solution of Sect.~\ref{sec:start}.
+
+Figure~\ref{fig:convergence} shows the convergence of the solver for 150 columns with 100 depth points. Of these, 90\% reached the tolerance within 39 iterations for \ion{Ca}{ii} and within 47 for \ion{Mg}{ii}. None of them required the Newton method, and in the $300\times300$ field of view of Sect.~\ref{sec:inversion} only a single column had to be solved a second time.
+
+Table~\ref{tab:time} gives the computing times. Statistical equilibrium alone takes about 50\,ms per column for \ion{Ca}{ii} and 175\,ms for \ion{Mg}{ii}, which requires more than twice as many frequencies. The other two entries are the times for all $300\times300$ columns of the field of view of Sect.~\ref{sec:inversion}. Its polarised spectra are synthesised in 28\,min on two GPUs. The response functions of these spectra to the temperature, the velocity and the magnetic field at all 90 depth points of a column, including the change of the populations, take about 0.3\,s per column on two GPUs, 8\,h for the whole field of view, which is about 18 times the cost of the spectra for 450 parameters per column.
+
+\begin{figure}[!hb]
+\centering
+\includegraphics[width=\columnwidth]{figures/convergence.pdf}
+\caption{Convergence of the solver for 150 Bifrost columns with 100 depth points, starting from the approximate solution of Sect.~\ref{sec:start}, for \ion{Ca}{ii} (blue) and \ion{Mg}{ii} (orange). $\max|\Delta\ln n|$ is the largest difference over levels and depths between $\ln n$ of the current estimate and of a reference solution converged to a much higher accuracy, and $N_{\rm it}$ is the number of Anderson iterations. The curves give the median over the columns, the shaded areas the range between the 10th and 90th percentiles. The dotted line marks an error of $10^{-4}$.}
+\label{fig:convergence}
+\end{figure}
+
+\begin{table}[!hb]
+\centering
+\caption{Computing times on RTX\,5090 GPUs, for convergence to a tolerance of $10^{-4}$ from the approximate solution of Sect.~\ref{sec:start}.}
+\label{tab:time}
+\begin{tabular}{lrrr}
+\hline\hline
+Task & Columns & GPUs & Time per column \\
+\hline
+\ion{Ca}{ii} populations & 150 & 1 & 50\,ms \\
+\ion{Mg}{ii} populations & 150 & 1 & 175\,ms \\
+Spectra & 90\,000 & 2 & 18\,ms \\
+Response functions & 90\,000 & 2 & 0.32\,s \\
+\hline
+\end{tabular}
+\tablefoot{Time per column: total time divided by the number of columns. Populations: statistical equilibrium of the model atom alone, 100 depth points. Spectra: the full Stokes vector of \ion{Ca}{ii} H, \ion{Ca}{ii} 8542\,\AA{} and \ion{Fe}{i} 6173\,\AA{}, with \ion{Ca}{ii} in non-LTE, 90 depth points. Response functions: to the temperature, the line-of-sight velocity and the three components of the magnetic field at every depth point, including the change of the populations, together with the spectra. Spectra and response functions: the whole field of view of Sect.~\ref{sec:inversion}.}
+\end{table}
+
+
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{figures/inv_design.pdf}
+\caption{Scheme of the inversion. (a) Temperature of the three-dimensional model atmosphere $\mathcal F_{\boldsymbol\theta}$ on three faces of the volume, for $\log\xi\geq-3$, with the column at position $(x,y)$. (b) The neural field: learned images at several resolutions, read at $(x,y)$, together with the height and features of the spectra observed there, are mapped by a network to the atmosphere (Eq.~\ref{eq:invatm}). (c) Temperature, velocity and vertical field of the column at $(x,y)$ (top row) and its observed (dots) and synthetic (lines) Stokes $I$ and $V$ of the three lines (middle and bottom rows); grey: noise. (d) The objective, Eq.~\eqref{eq:invobj}, minimised over the weights $\boldsymbol\theta$ with the response functions of all pixels.}
+\label{fig:inv_design}
+\end{figure*}
+
+\subsection{Inversion of a field of view}\label{sec:inversion}
+We inverted the polarised spectra of a $300\times300$-pixel field of view, a $14.3\times14.3$\,Mm$^2$ part of the enhanced-network simulation centred on a network patch of negative polarity and surrounded by quiet Sun. The synthetic observations follow a typical observing setup with the CRISP and CHROMIS Fabry-P\'erot instruments \citep{2026A&A...705A..55S} at the Swedish 1-m Solar Telescope \citep[SST;][]{Scharmer2003}. They consist of the four Stokes parameters of \ion{Fe}{i} 6173\,\AA{} and \ion{Ca}{ii} 8542\,\AA{}, as recorded with CRISP, sampled at 13 and 15 wavelengths, respectively, together with Stokes $I$ and, as now possible at the SST, Stokes $V$ of \ion{Ca}{ii} H, sampled at 13 wavelengths. They were computed with the code itself from the simulated columns, each brought into hydrostatic equilibrium on the column-mass grid of the inversion, with \ion{Ca}{ii} in non-LTE and \ion{Fe}{i} 6173\,\AA{} in LTE. The three lines probe different layers. \ion{Fe}{i} 6173\,\AA{} forms in the photosphere and constrains the photospheric vector magnetic field through the Zeeman effect, \ion{Ca}{ii} 8542\,\AA{} samples the photosphere in its wings and the middle chromosphere in its core, and the core of \ion{Ca}{ii} H reaches the upper chromosphere. Noise with a standard deviation $\sigma_k$ equal to $10^{-3}$ of the continuum intensity of each line was added to all Stokes parameters.
+
+This inversion scheme is one example of how the code can be used. The code provides the synthetic spectra of any set of columns together with their exact response functions, and these support a wide range of inversion schemes. The same quantities drive a conventional pixel-by-pixel Levenberg--Marquardt inversion, with the atmosphere parametrised by nodes in depth. On the GPU, the small normal equations of all pixels are solved together as a batch, in the same way as the non-LTE equations of the columns. Since the instrument acts linearly on the emergent spectra, the instrumental spectral profile, the spatial point-spread function of the telescope and the sampling of data sets with different spectral and spatial resolution are included by applying the same linear operators to the synthetic spectra and to the response functions, as in spatially coupled inversions \citep{vanNoort2012,delaCruz2019global}. We chose the neural field, the constraints and the synthetic observations of this section as an example of the most demanding case, the inversion of a whole field of view into a single three-dimensional atmosphere.
+
+\subsubsection{A three-dimensional model atmosphere}
+Rather than inverting each pixel independently, the inversion builds a single three-dimensional model atmosphere of the whole field of view (Fig.~\ref{fig:inv_design}). The atmosphere of pixel $i$ at the column mass $\xi$ is
+\begin{equation}
+ \boldsymbol a_i(\xi)=\mathcal F_{\boldsymbol\theta}\bigl(x_i,y_i,z_i(\xi);\boldsymbol f_i\bigr),
+ \label{eq:invatm}
+\end{equation}
+where $\boldsymbol a_i$ contains the logarithm of the temperature, the line-of-sight velocity and the three components of the magnetic field at the 90 points of the column-mass grid, $(x_i,y_i)$ is the horizontal position of the pixel, $z_i(\xi)$ the geometric height of the column-mass point $\xi$ in that pixel and $\boldsymbol f_i$ a set of features of the observed spectra of the pixel. The function $\mathcal F_{\boldsymbol\theta}$ is a neural field with adjustable weights $\boldsymbol\theta$, a neural network that represents the atmosphere as a continuous function of position \citep{Xie2022}. In our implementation, the horizontal position selects values from learned images of the field of view at five resolutions, from 16 to 300 pixels across, which are combined with the height and with the features $\boldsymbol f_i$, 32 numbers computed once from the observed Stokes profiles of the pixel and its surroundings by a small convolutional network, and a network of six layers turns them into the atmosphere at that point. Every pixel is described by $\mathcal F_{\boldsymbol\theta}$ alone, with no separate model for individual pixels. The heights $z_i(\xi)$ follow from hydrostatic equilibrium in each column, Eq.~\eqref{eq:hse}, and are updated from the current atmosphere every few iterations. 
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{figures/inv_spectra.pdf}
+\caption{Observed (top row) and synthetic (bottom row) monochromatic images of Stokes $I$ and $V$ of the three lines, at the wavelengths from line centre given above each column. Both Stokes parameters are normalised to the mean observed Stokes $I$ at the outermost blue wavelength of each line. Each column has a common grey scale for the observed and the synthetic image, linear except for the cores of \ion{Ca}{ii} 8542\,\AA{} (square root) and \ion{Ca}{ii} H (logarithmic). The observed images include noise with $\sigma=10^{-3}$ of the continuum intensity.}
+\label{fig:inv_spectra}
+\end{figure*}
+
+\subsubsection{Objective and constraints}\label{sec:invobj}
+For each pixel, the code computes the synthetic spectrum and its response functions, Eq.~\eqref{eq:rfdef}, to the temperature, the velocity and the three components of the magnetic field at every one of the 90 depth points, 450 parameters in all. With them, the misfit $\chi_i^2$ of pixel $i$ is approximated around its current atmosphere $\boldsymbol a_i^{\rm old}$ by the linearised misfit
+\begin{equation}
+ \chi_{i,\rm lin}^2(\boldsymbol a_i^{\rm old}+\Delta\boldsymbol a_i)=\sum_k\frac{1}{\sigma_k^2}\Bigl[I_{ik}^{\rm obs}-I_{ik}^{\rm syn}-\sum_s\mathcal R_{iks}\,\Delta a_{is}\Bigr]^2,
+ \label{eq:invchi}
+\end{equation}
+where $k$ runs over all observed wavelengths and Stokes parameters, $I_{ik}^{\rm obs}$ and $I_{ik}^{\rm syn}$ are the observed spectrum and the synthetic spectrum of $\boldsymbol a_i^{\rm old}$, $\mathcal R_{iks}$ is the response function of the spectral point $k$ to the parameter $s$ and $\Delta a_{is}$ the change of that parameter. For $\Delta\boldsymbol a_i=0$, Eq.~\eqref{eq:invchi} is the misfit $\chi_i^2(\boldsymbol a_i^{\rm old})$ of the synthetic spectrum. The weights of the field minimise
+\begin{equation}
+ \begin{split}
+ \mathcal L(\boldsymbol\theta)={}&\frac{1}{N_{\rm p}}\sum_{i=1}^{N_{\rm p}}\Bigl[\sum_d\max\bigl(\chi_{id,\rm lin}^2,E_d\bigr)+\lambda_i\sum_s K_{is}\,\Delta a_{is}^2\Bigr]\\
+ &+\sum_c w_c\,\mathcal P_c ,
+ \end{split}
+ \label{eq:invobj}
+\end{equation}
+with
+\begin{equation}
+ \Delta\boldsymbol a_i(\boldsymbol\theta)=\boldsymbol a_i(\boldsymbol\theta)-\boldsymbol a_i^{\rm old} ,\qquad K_{is}=\sum_k\frac{\mathcal R_{iks}^2}{\sigma_k^2} ,
+ \label{eq:invda}
+\end{equation}
+where $N_{\rm p}$ is the number of pixels, $\chi_{id,\rm lin}^2$ is the part of Eq.~\eqref{eq:invchi} that belongs to the data group $d$ (Stokes $I$, Stokes $Q$ and $U$ together, and Stokes $V$ of each line), $E_d$ is the value of the misfit of this group expected from the noise alone, $K_{is}$ is the diagonal element of the curvature matrix of $\chi_{i,\rm lin}^2$ for the parameter $s$, and $\lambda_i$ is the damping parameter of the pixel \citep{Levenberg1944,Marquardt1963}. The weights enter through $\boldsymbol a_i(\boldsymbol\theta)$, Eq.~\eqref{eq:invatm}, and through the constraints. A data group therefore drives the fit only until it is fitted to the noise, and the damping limits the change of each pixel in proportion to its own curvature. In pixels whose Stokes $Q$, $U$ and $V$ do not exceed five times the noise anywhere, the response of Stokes $I$ to the magnetic field is set to zero, so that the broadening of the lines is not explained by a spurious field.
+
+The constraints $\mathcal P_c$ act on $\mathcal F_{\boldsymbol\theta}$ at randomly chosen points of the volume, and their definitions and weights are given in Appendix~\ref{app:constraints}. The first makes the magnetic field solenoidal. The second makes it force-free \citep{WiegelmannSakurai2021} where the plasma $\beta$ is low, that is, in the chromosphere, while in the photosphere the field may exert a force on the gas. Two further terms make all quantities smooth in the horizontal directions, the second one specifically at the scale of a few pixels and a few depth points, at which noise in the data would otherwise produce structure in the chromosphere. The last two continue the atmosphere above the highest and below the deepest layer to which the spectra are sensitive without adding structure. The expressions and terms for each one of these losses given in Appendix~\ref{app:constraints}  were improved and perfected based on active discussions with the AI tool Claude.
+
+\subsubsection{Iteration}\label{sec:invit}
+The inversion is a Levenberg--Marquardt iteration (Algorithm~\ref{alg:inv}). Since the weights are shared by all pixels, the step is found by minimising Eq.~\eqref{eq:invobj} with the Adam optimiser \citep{KingmaBa2015} instead of a linear system for each pixel (Appendix~\ref{app:lm}).
+\begin{algorithm}[H]
+\caption{Inversion of a field of view}\label{alg:inv}
+\begin{algorithmic}[1]
+\Require initial weights $\boldsymbol\theta$, the same $\lambda_i$ in all pixels
+\State synthesise all pixels, compute their response functions
+\For{$k=1,2,\dots$}
+  \State store $\boldsymbol\theta$ and the current atmospheres $\boldsymbol a_i^{\rm old}=\boldsymbol a_i(\boldsymbol\theta)$
+  \State minimise Eq.~\eqref{eq:invobj} over $\boldsymbol\theta$ \Comment{Adam, no synthesis}
+  \State synthesise all pixels, evaluate Eq.~\eqref{eq:invobj} exactly
+  \If{it has not decreased} restore the stored $\boldsymbol\theta$ \EndIf
+  \State update $\lambda_i$ in every pixel \Comment{Appendix~\ref{app:lm}}
+  \State update the response functions \Comment{Appendix~\ref{app:broyden}}
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+A Levenberg--Marquardt inversion recomputes the response functions in every iteration. However, calculating a fresh set of response functions is very costly. On two RTX\,5090 GPUs, it takes about 8\,h, against half an hour for the synthesis (Table~\ref{tab:time}). We therefore compute them exactly only at the start, and afterwards correct them with the spectra synthesised in each iteration, recomputing them exactly only where the correction fails (Appendix~\ref{app:broyden}). This exact computation was needed on average only for 2\% of the pixels, and an iteration with this approach took about 50\,min.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{figures/inv_atmos.pdf}
+\caption{Temperature $T$, line-of-sight velocity $v_{\rm los}$ (positive upward, blue), line-of-sight magnetic field $B_{\rm los}$ (positive upward) and horizontal components $B_x$ (positive to the right) and $B_y$ (positive upward in the image) of the inversion and of the simulation, averaged over four layers of column mass: middle chromosphere ($\log\xi$ from $-4.2$ to $-2.85$), lower chromosphere ($-2.85$ to $-1.5$), upper photosphere ($-1.5$ to $-0.2$) and photosphere ($-0.2$ to $0.6$). The upper chromosphere, above $\log\xi=-4.2$, and the layers below $\log\xi=0.6$, to which the spectra are not sensitive, are not shown. Each pair of maps shares a colour scale that spans the 1st to 99th percentile of the simulation, symmetric about zero for $v_{\rm los}$ and the field components. In the chromosphere, the horizontal field of the inversion is not constrained by the spectra but results from the solenoidal and force-free terms.}
+\label{fig:inv_atmos}
+\end{figure*}
+
+\subsubsection{Results}
+We show the best-fit model atmosphere, obtained by iterating until the decrease of $\chi^2$ per iteration had become small. All maps show the full $300\times300$-pixel field of view of $14.3\times14.3$\,Mm$^2$.
+
+Figure~\ref{fig:inv_spectra} compares observed and synthetic images. The synthetic images reproduce the granulation in the wings of the lines, the network in the core of \ion{Fe}{i} 6173\,\AA{}, the polarity pattern of Stokes $V$, and the bright network and fibrils in the cores of \ion{Ca}{ii} 8542\,\AA{} and \ion{Ca}{ii} H. Stokes $V$ of all three lines and Stokes $Q$ and $U$ of \ion{Fe}{i} 6173\,\AA{} are fitted close to the noise in most pixels, and Stokes $I$ to within 1\% of the continuum intensity, with the largest residuals in the line cores and in the quiet Sun.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{figures/inv_fieldcut.pdf}
+\caption{Magnetic field in a vertical cut through the network patch, through its strongest flux concentration, in the inversion (top) and in the simulation (bottom). Colour: strength of the field in the plane of the cut. White: lines of the field projected onto the plane of the cut, drawn where this field exceeds 8\,G. The height $z$ is measured above the level $\log\xi=0.6$ of each column, and the vertical scale is stretched by a factor of about 2.}
+\label{fig:inv_cut}
+\end{figure*}
+
+Figure~\ref{fig:inv_atmos} shows the temperature, the velocity and the magnetic field of the inversion and of the simulation in four layers of column mass, from the middle chromosphere to the photosphere. We quantify the agreement by the mean difference, inversion minus simulation, and by the fraction of the spatial variance of the simulated map that the inversion reproduces,
+\begin{equation}
+ f_{\rm var}=1-\frac{\langle(Y^{\rm inv}-Y^{\rm sim})^2\rangle}{{\rm var}(Y^{\rm sim})},
+ \label{eq:varfrac}
+\end{equation}
+where $Y$ is the quantity shown and the average and the variance are taken over the pixels of a map. In the photosphere, the inversion recovers the granulation, with hot upflowing granules, cool downflowing intergranular lanes and bright points in the lanes of the network, and in the upper photosphere the reversed granulation, with cool gas above the granules and warm gas above the lanes, whose temperature it reproduces almost completely. In the lower and middle chromosphere, it places the hot structures around the network patch where they are in the simulation and reproduces about half of the variance of the temperature in the middle chromosphere and three quarters in the lower chromosphere. The upper chromosphere is not shown, because the cores of the two \ion{Ca}{ii} lines are sensitive to its temperature only around the network patch and do not constrain its structure elsewhere in the field of view. The line-of-sight velocity is recovered almost completely in the photosphere, with almost 90\% of its variance in the upper photosphere and the middle chromosphere, and about three quarters in the lower chromosphere.
+
+The lower three rows of Fig.~\ref{fig:inv_atmos} show the magnetic field. In the simulated photosphere, the field is concentrated in the intergranular lanes, in kilogauss flux concentrations of the negative-polarity network and in weaker concentrations of both polarities in the quiet Sun. The inversion reproduces the photospheric $B_{\rm los}$ almost completely. With height, the flux concentrations expand and merge into a canopy that covers a large part of the field of view in the middle chromosphere. The inversion recovers this expansion, constrained by Stokes $V$ of the two \ion{Ca}{ii} lines and by the solenoidal condition, to about 90\% of the variance of $B_{\rm los}$ in the lower and middle chromosphere.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{figures/inv_height_levels.pdf}
+\caption{Height mapping of the inversion. Left: height $z$ of the level $\log\xi=-4$ above the level $\log\xi=0.6$ of the same column, in the inversion and in the simulation, with a common colour scale. Right: inverted against simulated $z$ for all pixels at $\log\xi=-2$, $-4$ and $-5$. Dashed line: equality.}
+\label{fig:inv_height}
+\end{figure*}
+
+Since the field of view is observed at disk centre, the transverse field is the horizontal field. Stokes $Q$ and $U$ are invariant under a reversal of the transverse field, so that a pixel-by-pixel inversion determines its azimuth only up to 180$^\circ$, and the ambiguity must be resolved afterwards with additional assumptions \citep{Metcalf2006}. In the three-dimensional model, the azimuth follows from the solenoidal condition, which ties the horizontal field of each column to the vertical field of its neighbours. In the chromosphere, $B_x$ changes sign from left to right across the network patch and $B_y$ from bottom to top, so that the canopy field converges towards the negative-polarity patch from all sides. The inversion reproduces this pattern with about three quarters of the variance of $B_x$ and $B_y$, and the azimuth is correctly disambiguated, that is, within 90$^\circ$ of that of the simulation, in nearly all pixels where the inverted transverse field exceeds 20\,G. 
+
+This agreement is obtained although the spectra carry almost no information on the chromospheric transverse field. The transverse field of the simulated chromosphere is weak, mostly a few tens of gauss. Since in the weak-field regime the Zeeman-induced linear polarisation scales with the square of the transverse field strength, Stokes $Q$ and $U$ of \ion{Ca}{ii} 8542\,\AA{} remain below five times the noise in all pixels. The chromospheric transverse field of the inversion therefore follows from the photospheric field through the solenoidal and force-free terms, within the same model whose temperature and velocity fit the spectra. In the photosphere, the transverse field is also weak in most pixels. It is constrained by Stokes $Q$ and $U$ of \ion{Fe}{i} 6173\,\AA{}, which exceed five times the noise in only about 2\% of the pixels, at the edges of the flux concentrations. There, the azimuth is correctly disambiguated in four fifths of the pixels. Elsewhere, the linear polarisation of \ion{Fe}{i} 6173\,\AA{} is below the noise, and the small-scale transverse field of the photosphere is not constrained by the spectra.
+
+Figure~\ref{fig:inv_cut} shows the magnetic field in a vertical cut through the network patch and summarises the main result of the inversion. In both atmospheres, kilogauss flux concentrations rooted in the intergranular lanes expand with height, merge and form a canopy at 0.5--1\,Mm that spans the weak-field regions between them. The inversion places the flux concentrations where they are in the simulation and reproduces their expansion, the direction in which the field fans out from each of them and the strength of the field in the canopy. It therefore recovers the magnetic structure of the network from the photosphere into the chromosphere, with the field continuous across columns and in height.
+
+The inversion determines the atmosphere as a function of column mass. The geometric heights then follow from its temperature through hydrostatic equilibrium, Eq.~\eqref{eq:hse}, and we measure them as the height $z$ of each level above the level $\log\xi=0.6$ of the same column. The absolute height of each column, such as the Wilson depression of the flux concentrations, does not change the spectrum of the column and is not recovered. Figure~\ref{fig:inv_height} compares $z$ with that of the simulated columns from which the spectra were computed, which were also brought into hydrostatic equilibrium. The levels of constant column mass are corrugated, raised where the atmosphere below them is hot and lowered where it is cool, and this corrugation sets the geometric height at which each line samples the atmosphere in each pixel. Up to the lower chromosphere ($\log\xi=-2$), the inverted heights lie on those of the simulation. In the middle chromosphere ($\log\xi=-4$), the inversion reproduces the raised regions around the network patch and the lower regions between them. The inversion therefore recovers not only the atmosphere on a scale of column mass but also its geometric height scale, and the three-dimensional model places the structures it contains at the correct heights, as spatial derivatives such as the divergence of the magnetic field and the electric currents require. At $\log\xi=-5$, in the upper chromosphere, the spectra constrain the temperature only around the network patch, and the inverted heights follow those of the simulation with a larger spread and lie somewhat higher on average.
+
+\section{Discussion and conclusions}\label{sec:discussion}
+
+We have implemented a 1.5D non-LTE radiative transfer code for GPUs that solves multi-atom NLTE problems, including PRD effects, synthesises the Zeeman-induced full-Stokes vector and computes the exact response functions of the emergent spectrum. It converges the atomic populations of a column in tens to hundreds of milliseconds, so that every pixel of a large field of view can be synthesised in non-LTE and its response functions computed exactly.
+
+To validate this code, we inverted a synthetic full-Stokes observation of an enhanced-network region of a 3D MHD simulation into a single three-dimensional model atmosphere, in which the temperature, the velocity, the vector magnetic field and the geometric heights are continuous functions of position. The inverted model recovers the thermal structure of the photosphere, the hot chromospheric structures, the geometric height scale and the magnetic field of the network from the photosphere into the chromosphere, with its canopy and the azimuth of the transverse field.
+
+This changes how chromospheric spectropolarimetry can be analysed. The pixel-by-pixel inversion, the resolution of the 180$^\circ$ azimuth ambiguity and the extrapolation of the photospheric field into the chromosphere become a single fit, constrained by the spectra and by the equations that the atmosphere obeys. Because the model is continuous in three dimensions, quantities that require spatial derivatives, such as the electric currents, the Lorentz force and the magnetic connectivity between the photosphere and the chromosphere, can be computed directly from it.
+
+The code is not restricted to observations at disk centre. The viewing angle can vary from pixel to pixel and the columns can be set up in spherical geometry, so that observations near the limb and of large parts of the solar disk can be inverted in the same way. Natural next applications are targets with stronger chromospheric fields, such as plage, sunspots, flare ribbons and active-region filaments, where the chromospheric lines show measurable linear polarisation \citep{Pietrow2020,Vissers2022}, and time series of whole fields of view.
+
+The code thus turns chromospheric spectropolarimetry into physically consistent three-dimensional models of the lower solar atmosphere, in which the temperature, the velocity and the vector magnetic field are determined together by the observed spectra and by the equations they obey, at a time when the largest solar telescopes provide such observations at high resolution and cadence.
+
+\begin{acknowledgements}
+The authors gratefully acknowledge funding by the European Union through the European Research Council (ERC) under the Horizon Europe programme (MAGHEAT, grant agreement 101088184), the Swedish Research Council (registration numbers 2022-03535 and 2021-05613) and the Swedish National Space Agency (2021-00116). The Institute for Solar Physics is supported by a grant for research infrastructures of national importance from the Swedish Research Council (registration number 2021-00169). The computations were enabled by resources provided by the National Academic Infrastructure for Supercomputing in Sweden (NAISS), partially funded by the Swedish Research Council through grant agreement no. 2022-06725, which also awarded this project access to the LUMI supercomputer, owned by the EuroHPC Joint Undertaking and hosted by CSC (Finland) and the LUMI consortium. MK acknowledges that the implementation and optimisation of the code on GPUs were carried out with the assistance of Claude (Anthropic), under the constant supervision of the authors. This AI tool was also used to explore better algorithms and methods in different parts of the manuscript, such as the use of preconditioned Anderson iterations as a cheaper alternative to GMRES, the multi-secant approach to the update of the response functions as an alternative to Broyden's method, the error-oriented step-size control of the damped Newton iteration (Appendix~\ref{app:newton}), and to formulate the most optimal forms and combinations of terms for the physical penalties of Appendix~\ref{app:constraints}. 
+\end{acknowledgements}
+\bibliographystyle{aa}
+\bibliography{references}
+
+\begin{appendix}
+\section{Step control of the Newton iteration}\label{app:newton}
+Equation~\eqref{eq:ptc} is a linearly implicit Euler step of length $\Delta t$ of the evolution in which the estimate changes at the rate $\boldsymbol F$ and comes to rest at the solution \citep[Sect.~6.4]{Deuflhard2004}. A small $\Delta t$ follows this evolution closely, and for $\Delta t\to\infty$ the step becomes the Newton step. From the nonlinearity of the problem, \citet[Sect.~6.4]{Deuflhard2004} derived an optimal $\Delta t$ that scales roughly as the inverse of $\|\boldsymbol F\|$. This justifies the popular rule of letting $\Delta t$ grow as the residual falls \citep{KelleyKeyes1998},
+\begin{equation}
+ \Delta t^{\rm new}=\Delta t\,\frac{\|\boldsymbol F(\boldsymbol x)\|}{\|\boldsymbol F(\boldsymbol x+\boldsymbol d)\|} .
+ \label{eq:ser}
+\end{equation}
+
+This rule judges the step by the residual. Our residual, Eq.~\eqref{eq:residual}, is the change that one iteration makes to the estimate, and in an optically thick line one iteration changes an error of the populations by only a fraction $\varepsilon$ of it (Sect.~\ref{sec:map}). The largest errors therefore produce the smallest residuals, and a step that removes much of such an error can still increase $\|\boldsymbol F\|$ and be shortened by Eq.~\eqref{eq:ser}. The same limitation of residual-based step control arises in Newton methods with ill-conditioned Jacobians. \citet[Sect.~3.3]{Deuflhard2004} overcame it by measuring the nonlinearity in the unknowns rather than in the residual. In the damped Newton method, which takes the step $\lambda\Delta\boldsymbol x$ with damping factor $\lambda$ and Newton correction $\Delta\boldsymbol x$, the residual after the step is compared with its linear prediction, and the deviation, mapped back through $\mathbf J^{-1}$, gives the estimate
+\begin{equation}
+ \begin{gathered}
+ [h]=\frac{2\,\bigl\|\mathbf J^{-1}\bigl(\boldsymbol F(\boldsymbol x+\lambda\Delta\boldsymbol x)-(1-\lambda)\boldsymbol F(\boldsymbol x)\bigr)\bigr\|}{\lambda^2\,\|\Delta\boldsymbol x\|} ,\\
+ \Delta\boldsymbol x=-\mathbf J^{-1}\boldsymbol F(\boldsymbol x),\qquad \lambda=\min\bigl(1,1/[h]\bigr),
+ \end{gathered}
+ \label{eq:deuflh}
+\end{equation}
+of the nonlinearity and the damping factor for the next step \citep[Sect.~3.3.3]{Deuflhard2004}.
+
+We transfer this estimate to the step of Eq.~\eqref{eq:ptc}, whose linear prediction of the residual is
+\begin{equation}
+ \boldsymbol F(\boldsymbol x+\boldsymbol d)=\boldsymbol F(\boldsymbol x)+\mathbf J\boldsymbol d=\frac{\boldsymbol d}{\Delta t} ,
+ \label{eq:ptclin}
+\end{equation}
+with $\mathbf M$ in place of the Jacobian,
+\begin{equation}
+ \omega=\frac{\bigl\|\mathbf M^{-1}\bigl(\boldsymbol F(\boldsymbol x+\boldsymbol d)-\boldsymbol d/\Delta t\bigr)\bigr\|_\infty}{\|\boldsymbol d\|_\infty} ,
+ \label{eq:omega}
+\end{equation}
+evaluated for the populations. Since $\mathbf M$ contains the coupling of the populations of all depths through the radiation field, errors that one iteration barely changes enter $\omega$ with their full size. With $\boldsymbol d$ in place of $\lambda\Delta\boldsymbol x$, $\omega$ is half the estimated nonlinearity $\lambda[h]$ over the step, so that $\omega=1/2$ corresponds to the damping factor of Eq.~\eqref{eq:deuflh}. A step is accepted if $\omega<0.5$, and $\Delta t$ is updated with a safety factor of two,
+\begin{equation}
+ \Delta t^{\rm new}=\begin{cases}\Delta t\,\min\bigl[10,\,\max\bigl(1.5,\,0.25/\omega\bigr)\bigr], & \omega<0.5,\\ \Delta t/4, & \omega\ge0.5,\end{cases}
+ \label{eq:dtupd}
+\end{equation}
+so that the next step aims at $\omega\approx0.25$. The constants are our choices.
+
+\section{Jacobian of the residual}\label{app:jac}
+The residual of Eq.~\eqref{eq:residual} is the result of one iteration minus the estimate. Differentiating it with respect to the estimate gives
+\begin{equation}
+ \mathbf J=\frac{\partial\boldsymbol F}{\partial\boldsymbol x}=\frac{\partial\boldsymbol G}{\partial\boldsymbol x}-\mathbf I .
+ \label{eq:jac_G}
+\end{equation}
+The first term describes how the new values produced by one iteration depend on the old values. The identity comes from the old values themselves, which enter the residual with a negative sign. Written out for the three groups of unknowns, the populations, the profile ratios and $J^{\rm sc}$, the Jacobian is
+\begin{equation}
+ \mathbf J=\begin{pmatrix}
+ \tfrac{\partial\ln\boldsymbol n^{\rm new}}{\partial\ln\boldsymbol n^{\rm old}}-\mathbf I &
+ \tfrac{\partial\ln\boldsymbol n^{\rm new}}{\partial\ln\boldsymbol\rho^{\rm old}} &
+ \tfrac{\partial\ln\boldsymbol n^{\rm new}}{\partial\ln\boldsymbol J^{\rm sc,old}}\\[8pt]
+ \tfrac{\partial\ln\boldsymbol\rho^{\rm new}}{\partial\ln\boldsymbol n^{\rm old}} &
+ \tfrac{\partial\ln\boldsymbol\rho^{\rm new}}{\partial\ln\boldsymbol\rho^{\rm old}}-\mathbf I &
+ \tfrac{\partial\ln\boldsymbol\rho^{\rm new}}{\partial\ln\boldsymbol J^{\rm sc,old}}\\[8pt]
+ \tfrac{\partial\ln\boldsymbol J^{\rm sc,new}}{\partial\ln\boldsymbol n^{\rm old}} &
+ \tfrac{\partial\ln\boldsymbol J^{\rm sc,new}}{\partial\ln\boldsymbol\rho^{\rm old}} &
+ \tfrac{\partial\ln\boldsymbol J^{\rm sc,new}}{\partial\ln\boldsymbol J^{\rm sc,old}}-\mathbf I
+ \end{pmatrix}
+ \label{eq:jac_full}
+\end{equation}
+We denote these blocks by $\mathbf J_{\rm pp}$, $\mathbf J_{{\rm p}\rho}$, $\mathbf J_{\rm ps}$ in the first row, $\mathbf J_{\rho{\rm p}}$, $\mathbf J_{\rho\rho}$, $\mathbf J_{\rho{\rm s}}$ in the second and $\mathbf J_{\rm sp}$, $\mathbf J_{{\rm s}\rho}$, $\mathbf J_{\rm ss}$ in the third, where p, $\rho$ and s stand for the populations, the profile ratios and $J^{\rm sc}$.
+
+Every block couples all depths, because the new values at one depth depend on the old values at all depths through the radiation field. The first row describes how the new populations respond to the old populations, to the profile ratios, which change the emission profiles, and to $J^{\rm sc}$, which changes the scattering emissivity. The second and third rows describe the corresponding responses of the profile ratios (Eq.~\ref{eq:prd}) and of $J^{\rm sc}$.
+
+The block that matters most is $\mathbf J_{\rm pp}$. $\Lambda$-iteration, the repeated application of $\boldsymbol G$, multiplies the error of the populations in every iteration by approximately $\partial\ln\boldsymbol n^{\rm new}/\partial\ln\boldsymbol n^{\rm old}$. In optically thick lines, the new populations at a depth are largely set by the old populations around it (Sect.~\ref{sec:map}), so that this matrix is close to the identity, and the error decreases by only a fraction of about $\varepsilon$ per iteration. $\mathbf J_{\rm pp}$, the difference of the two, is then small in exactly these slowly converging directions. Newton's method divides the residual by $\mathbf J$ and therefore removes these errors in a single step. The profile ratios and $J^{\rm sc}$, in contrast, depend only weakly on their own old values, so that $\mathbf J_{\rho\rho}$ and $\mathbf J_{\rm ss}$ are close to $-\mathbf I$ and these unknowns converge quickly by themselves. The preconditioner of Sect.~\ref{sec:block} therefore takes only $\mathbf J_{\rm pp}$ from the Jacobian,
+\begin{equation}
+ \mathbf M=\begin{pmatrix}-\mathbf J_{\rm pp}&0&0\\0&\mathbf I&0\\0&0&\mathbf I\end{pmatrix}.
+ \label{eq:mprec}
+\end{equation}
+Its inverse is block-diagonal as well, so that the preconditioned residual of Eq.~\eqref{eq:precond} is
+\begin{equation}
+ \mathbf M^{-1}=\begin{pmatrix}-\mathbf J_{\rm pp}^{-1}&0&0\\0&\mathbf I&0\\0&0&\mathbf I\end{pmatrix},\qquad
+ \boldsymbol r_k=\mathbf M^{-1}\boldsymbol F_k=\begin{pmatrix}-\mathbf J_{\rm pp}^{-1}\boldsymbol F_{\rm p}\\ \boldsymbol F_\rho\\ \boldsymbol F_{\rm s}\end{pmatrix},
+ \label{eq:minv}
+\end{equation}
+where $\boldsymbol F_{\rm p}$, $\boldsymbol F_\rho$ and $\boldsymbol F_{\rm s}$ are the components of the residual for the populations, the profile ratios and $J^{\rm sc}$. $\mathbf J_{\rm pp}^{-1}$ is never formed. The population part is computed with the LU factors of $\mathbf J_{\rm pp}$, and it is the Newton correction for the populations with the radiative coupling between all depths. The components for the profile ratios and $J^{\rm sc}$ are left unchanged, so that for these unknowns the step is the change made by one iteration, a $\Lambda$-iteration step.
+
+
+We compute $\mathbf J_{\rm pp}$ by following a change of the old population of level $b$ at depth $j$ through one iteration to the new population of level $a$ at depth $i$,
+\begin{equation}
+ n^{\rm old}_b(j)\;\xrightarrow{\;\partial S/\partial\ln n\;}\;S_\nu(j)\;\xrightarrow{\;\Lambda\;}\;I_\nu(i)\;\xrightarrow{\;W\;}\;R_\kappa(i)\;\xrightarrow{\;\partial\ln n/\partial R\;}\;n^{\rm new}_a(i).
+ \label{eq:chain}
+\end{equation}
+The change of the population changes the source function at depth $j$. The $\Lambda$ operator, $\Lambda_{\nu\boldsymbol\Omega}(i,j)$, gives the resulting change of the intensity at depth $i$. The quadrature weights $W_\kappa$, which include the line profiles, convert it into a change of the radiative rates $R_\kappa(i)$, and the change of the rates changes the new populations at depth $i$. The chain rule gives the first term of $\mathbf J_{\rm pp}$ as the product of these factors,
+\begin{equation}
+ \frac{\partial\ln n^{\rm new}_a(i)}{\partial\ln n^{\rm old}_b(j)}
+ =\sum_\kappa \frac{\partial\ln n^{\rm new}_a(i)}{\partial R_\kappa(i)}\sum_{\nu,\boldsymbol\Omega}\!W_\kappa(\nu,\boldsymbol\Omega,i)\,
+   \Lambda_{\nu\boldsymbol\Omega}(i,j)\,\frac{\partial S_\nu(j)}{\partial\ln n^{\rm old}_b(j)} .
+ \label{eq:block}
+\end{equation}
+All factors except $\Lambda$ are local. The $\Lambda$ operator is computed exactly by linearising the formal solution with respect to the source function at every depth, which provides the full non-local operator, in contrast with the approximate operator of \citet{RybickiHummer1991}, which only retains its diagonal. The last factor, the change of the source function, follows from the extinction coefficient and the emissivity of Eq.~\eqref{eq:opac}. The first factor, the change of the new populations with the rates, follows from differentiating the statistical equilibrium equations at depth $i$, written with the rate matrix $\boldsymbol\Gamma$ \citep{RybickiHummer1991},
+\begin{equation}
+ \boldsymbol\Gamma\,\frac{\partial\boldsymbol n^{\rm new}}{\partial R_\kappa}=-\frac{\partial\boldsymbol\Gamma}{\partial R_\kappa}\,\boldsymbol n^{\rm new},
+ \label{eq:gamma}
+\end{equation}
+together with the condition that the derivatives of the populations of an element sum to zero, which replaces the equation of its most populated level. The only approximation in Eq.~\eqref{eq:block} is that the change of the optical-depth scale caused by a change of the populations is neglected, although the change of the opacity is taken into account through the source function.
+
+The other eight blocks are never formed. The damped Newton iteration includes all of them through the products of $\mathbf J$ with vectors that GMRES requires, each of which is one evaluation of the linearised iteration. The Anderson iteration accounts for them through the changes of the residual between its iterations (Sect.~\ref{sec:anderson}).
+
+\section{Algorithms of the solver}\label{app:alg}
+Algorithms~\ref{alg:anderson} and \ref{alg:newton} summarise the two iterations of Sects.~\ref{sec:anderson} and \ref{sec:newton}. Both evaluate one iteration $\boldsymbol G$ of Sect.~\ref{sec:map} at the current estimate, compute a step $\boldsymbol d_k$ from the residual, and move to $\boldsymbol x_k+\boldsymbol d_k$. They differ only in how $\boldsymbol d_k$ is computed. A column starts with Algorithm~\ref{alg:anderson} and continues with Algorithm~\ref{alg:newton} only if the Anderson iteration fails.
+
+\begin{algorithm}[H]
+\caption{Preconditioned Anderson iteration}\label{alg:anderson}
+\begin{algorithmic}[1]
+\Require $\boldsymbol x_0$, $N_{\rm mem}$
+\State compute $\mathbf M$ at $\boldsymbol x_0$ and its LU factors
+\For{$k=0,1,2,\dots$}
+  \State evaluate $\boldsymbol G(\boldsymbol x_k)$ \Comment{one iteration, Sect.~\ref{sec:map}}
+  \State $\boldsymbol F_k\gets\boldsymbol G(\boldsymbol x_k)-\boldsymbol x_k$
+  \If{$\boldsymbol x_k$ is converged} \Return $\boldsymbol x_k$ \EndIf
+  \State $\boldsymbol r_k\gets\mathbf M^{-1}\boldsymbol F_k$
+  \State store $\boldsymbol x_k-\boldsymbol x_{k-1}$ and $\boldsymbol r_k-\boldsymbol r_{k-1}$ \Comment{if $k>0$}
+  \State $\Delta\mathbf X_k$, $\Delta\mathbf R_k\gets$ the last $N_{\rm mem}$ stored pairs
+  \State $\boldsymbol\gamma_k\gets$ Eq.~\eqref{eq:anderson_gamma} \Comment{none for $k=0$}
+  \State $\boldsymbol d_k\gets\boldsymbol r_k-(\Delta\mathbf X_k+\Delta\mathbf R_k)\,\boldsymbol\gamma_k$
+  \State $\boldsymbol x_{k+1}\gets\boldsymbol x_k+\boldsymbol d_k$
+  \If{$\max|\boldsymbol F_k|$ not halved in 8 iterations}
+    \State recompute $\mathbf M$ at $\boldsymbol x_{k+1}$, empty the memory
+  \EndIf
+  \If{$\boldsymbol F_k$ non-finite or growing, or $k>120$}
+    \State continue with Algorithm~\ref{alg:newton} from $\boldsymbol x_k$
+  \EndIf
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+\begin{algorithm}[H]
+\caption{Damped Newton iteration}\label{alg:newton}
+\begin{algorithmic}[1]
+\Require $\boldsymbol x_0$, $\Delta t$, $\mathbf M$ \Comment{$\mathbf M$ from Algorithm~\ref{alg:anderson}}
+\For{$k=0,1,2,\dots$}
+  \State evaluate $\boldsymbol G(\boldsymbol x_k)$ \Comment{one iteration, Sect.~\ref{sec:map}}
+  \State $\boldsymbol F_k\gets\boldsymbol G(\boldsymbol x_k)-\boldsymbol x_k$
+  \If{$\boldsymbol x_k$ is converged} \Return $\boldsymbol x_k$ \EndIf
+  \State $\boldsymbol d_k\gets$ Eq.~\eqref{eq:ptc} solved by GMRES \Comment{preconditioner $\mathbf M$}
+  \State evaluate $\boldsymbol G(\boldsymbol x_k+\boldsymbol d_k)$ and $\omega$ \Comment{Eq.~\eqref{eq:omega}, with $\mathbf M$}
+  \If{$\omega$ is small} $\boldsymbol x_{k+1}\gets\boldsymbol x_k+\boldsymbol d_k$, increase $\Delta t$
+  \Else\ $\boldsymbol x_{k+1}\gets\boldsymbol x_k$, decrease $\Delta t$ \EndIf
+  \If{GMRES did not reach its tolerance}
+    \State recompute $\mathbf M$ at $\boldsymbol x_{k+1}$
+  \EndIf
+  \If{the step was rejected}
+    \If{$\ln\boldsymbol n$ moved by $>0.1$ since the last $\mathbf M$}
+      \State recompute $\mathbf M$ at $\boldsymbol x_{k+1}$
+    \EndIf
+  \EndIf
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+\section{Constraints of the inversion}\label{app:constraints}
+The spectra do not determine the whole three-dimensional atmosphere. The chromospheric transverse field produces almost no linear polarisation, the core of \ion{Ca}{ii} H is sensitive to the temperature of the upper chromosphere only near the network, the deepest layers below $\log\xi=0.63$ do not affect the spectra, and the effect of a change confined to one pixel and one depth point is often below the noise. Wherever the spectra are silent, the neural field could take any value, and the fit could even introduce structure that only reproduces the noise. The constraints $\mathcal P_c$ of Eq.~\eqref{eq:invobj} supply the missing information. They express either physical conditions that the solar atmosphere satisfies, or the assumption that the atmosphere has no more structure than the data require. Each constraint is evaluated on $\mathcal F_{\boldsymbol\theta}$ at a few thousand randomly chosen points of the volume in every gradient step, with the spatial derivatives evaluated from the values of $\mathcal F_{\boldsymbol\theta}$ at the neighbouring pixels, one pixel, $\Delta x$, apart, and at heights 20\,km above and below the point. Each term is expressed in units of a scale that states how large a violation is tolerated, and most use the Huber function $\mathcal H$, which is quadratic for arguments smaller than one and linear for larger ones, so that a few points with a strong genuine structure, such as the edge of a flux concentration, do not dominate the term. The weights $w_c$ of the terms, relative to the data term of Eq.~\eqref{eq:invobj} normalised to its noise expectation, and their scales are listed in Table~\ref{tab:constraints}.
+
+\paragraph{Magnetic field.} The field must be solenoidal. Since the inversion determines the vertical field from Stokes $V$ in every pixel, this condition ties the horizontal field of each column to the variation of the vertical field with height, which is how the model resolves the $180^\circ$ ambiguity of the transverse field. We penalise the divergence relative to the local field strength $B$,
+\begin{equation}
+ \mathcal P_{\rm div}=\Bigl\langle\mathcal H\Bigl(\frac{\Delta x\,\nabla\cdot\boldsymbol B}{\sigma_{\rm B}\,(B+B_0)}\Bigr)\Bigr\rangle,
+ \label{eq:pdiv}
+\end{equation}
+where $\langle\cdot\rangle$ is the average over the sampled points, $\sigma_{\rm B}=0.03$ tolerates a change of the flux through a pixel of 3\% of the field strength, and $B_0=50$\,G keeps points with a very weak field from dominating.
+
+In the chromosphere, the magnetic pressure exceeds the gas pressure, the gas cannot balance a Lorentz force, and the field is close to force-free. We describe the importance of the field by
+\begin{equation}
+ f_{\rm m}=\frac{1}{1+\beta},\qquad \beta=\frac{2\mu_0P_{\rm gas}}{B^2},
+ \label{eq:fmag}
+\end{equation}
+where $\beta$ is the plasma $\beta$ and the gas pressure follows from the column mass as in Eq.~\eqref{eq:hse}, so that $f_{\rm m}$ is close to one in the chromosphere and close to zero in the photosphere. With the current density $\boldsymbol j$ and its component $\boldsymbol j_\perp$ perpendicular to the field,
+\begin{equation}
+ \boldsymbol j=\frac{\nabla\times\boldsymbol B}{\mu_0},\qquad \boldsymbol j_\perp=\boldsymbol j-\frac{(\boldsymbol j\cdot\boldsymbol B)\,\boldsymbol B}{B^2},
+ \label{eq:jperp}
+\end{equation}
+the force-free term is
+\begin{equation}
+ \mathcal P_{\rm ff}=\Bigl\langle f_{\rm m}\,\frac{|\boldsymbol j\times\boldsymbol B|^2}{j^2B^2}\Bigr\rangle+\frac{w_\perp}{w_{\rm ff}}\Bigl\langle f_{\rm m}\,\mathcal H\Bigl(\frac{\mu_0\Delta x\,\boldsymbol j_\perp}{\sigma_{\rm B}(B+B_0)}\Bigr)\Bigr\rangle .
+ \label{eq:pff}
+\end{equation}
+The first part is the squared sine of the angle between the current and the field \citep{WiegelmannSakurai2021}, which vanishes for a force-free field whatever the strength of the current. Since it does not limit the current itself, the second part penalises the current perpendicular to the field, which is the one that exerts the Lorentz force, in the same relative units as Eq.~\eqref{eq:pdiv}. It also suppresses small spurious polarities that the noise in Stokes $V$ would otherwise produce, because these carry strong currents across the field. Currents along the field are not penalised, and in the photosphere, where $f_{\rm m}$ is small, the field may exert a force on the gas.
+
+\paragraph{Horizontal structure.} The spectra constrain each pixel separately, and noise that differs from pixel to pixel would produce structure at the scale of single pixels. The first smoothness term penalises the curvature of each quantity $\zeta$ along the two horizontal directions, where $\zeta$ is the logarithm of the temperature, the line-of-sight and microturbulent velocities, or one of the three components of the field,
+\begin{equation}
+ \mathcal P_{\rm s}=\Bigl\langle\sum_\zeta\Bigl[\mathcal H\Bigl(\frac{\Delta_xa_\zeta}{\varsigma_\zeta}\Bigr)+\mathcal H\Bigl(\frac{\Delta_ya_\zeta}{\varsigma_\zeta}\Bigr)\Bigr]\Bigr\rangle,
+ \label{eq:psm}
+\end{equation}
+where $\Delta_xa_\zeta$ is the sum of the values of $a_\zeta$ at the two neighbouring pixels along $x$ minus twice its value at the point, $\Delta_ya_\zeta$ the same along $y$, and the scale $\varsigma_\zeta$ is 0.05 for the logarithm of the temperature, 0.5\,km\,s$^{-1}$ for the velocities and 50\,G for the field. This term acts at every depth.
+
+In the chromosphere, a change of the atmosphere at a single depth point affects the spectra only weakly, and the fit can place structure at the scale of a few pixels and a few depth points that the noise of the data does not exclude. The second term targets this scale. For a sampled point at depth index $k$, we first average each quantity over depth with a Gaussian of width four depth points, that is, we compute the amplitude of the Gaussian depth profile centred at $k$ that best matches the quantity,
+\begin{equation}
+ \bar a_\zeta(x,y)=\frac{\sum_{k'}\mathcal G_{kk'}\,a_\zeta(x,y,k')}{\sum_{k'}\mathcal G_{kk'}^2},\qquad \mathcal G_{kk'}={\rm e}^{-(k'-k)^2/32},
+ \label{eq:pssavg}
+\end{equation}
+where $k'$ runs over nine depth points from $k-8$ to $k+8$ in steps of two. The small-scale part of this average is its difference from the mean of the eight pixels two pixels away, along the axes and the diagonals,
+\begin{equation}
+ \tilde a_\zeta(x,y)=\bar a_\zeta(x,y)-\frac18\sum_{(\delta x,\delta y)}\bar a_\zeta(x+\delta x,y+\delta y),
+ \label{eq:psshp}
+\end{equation}
+where $\delta x$ and $\delta y$ take the values $-2$, $0$ and $2$ pixels, excluding the point itself. The term is
+\begin{equation}
+ \mathcal P_{\rm ss}=\Bigl\langle\sum_\zeta\mathcal H_2\Bigl(\frac{\tilde a_\zeta}{\varsigma^{\rm ss}_\zeta}\Bigr)\Bigr\rangle_{\log\xi<-0.24},
+ \label{eq:pss}
+\end{equation}
+with the scales $\varsigma^{\rm ss}_\zeta$ of 0.02 for the logarithm of the temperature, 0.2\,km\,s$^{-1}$ for the velocity and 5\,G for each field component, and the Huber function $\mathcal H_2$ that becomes linear at two scales, so that genuine sharp structures pay only in proportion to their size. For the temperature and the velocity, it acts above $\log\xi=-0.24$ only, since the photosphere is well constrained by the spectra. For the magnetic field, it acts only above $\log\xi=-4.2$, where the response of the spectra to the field is not used. Smoothing the field at lower heights would remove structure that the field inherits from $B_{\rm los}$ through the solenoidal condition. The term is normalised per pixel and per independent depth range in the same way as the data term. Both smoothness terms only add information where the spectra are silent, because a structure that the spectra require reduces the data term by more than it costs here.
+
+\paragraph{Top and bottom of the atmosphere.} Above the highest depth point at which a change of the temperature by 10\% changes the spectrum of the pixel by more than the noise, typically the four upper depth points, above $\log\xi=-5.2$, the spectra carry no information on the column. There, the term
+\begin{equation}
+ \mathcal P_{\rm top}=\frac{1}{N_{\rm p}}\sum_i\sum_{k\in{\rm top}}\Bigl[\mathcal H\Bigl(\frac{\ln T_{i,k+1}-\ln T_{i,k}}{0.01}\Bigr)+\mathcal H\Bigl(\frac{v_{i,k+1}-v_{i,k}}{0.1\,{\rm km\,s^{-1}}}\Bigr)\Bigr]
+ \label{eq:ptop}
+\end{equation}
+continues the temperature and velocity of the highest constrained depth point upward without change, where $T_{i,k}$ and $v_{i,k}$ are the temperature and velocity of pixel $i$ at depth point $k$, and the sum runs over the unconstrained depth points of the pixel. Below $\log\xi=0.63$, the spectra are not sensitive either, and the term
+\begin{equation}
+ \mathcal P_{\rm bot}=\Bigl\langle\sum_\zeta\mathcal H\Bigl(\frac{a_{\zeta,k+1}-2a_{\zeta,k}+a_{\zeta,k-1}}{\varsigma^{\rm bot}_\zeta}\Bigr)\Bigr\rangle_{\log\xi>0.63}
+ \label{eq:pbot}
+\end{equation}
+makes the depth profiles there straight lines in $\log\xi$, as expected for the nearly adiabatic stratification below the surface, with scales $\varsigma^{\rm bot}_\zeta$ of 0.005 for the logarithm of the temperature, 0.1\,km\,s$^{-1}$ for the velocity and 20\,G for the field.
+
+\begin{table}[!t]
+\centering
+\caption{Weights and scales of the constraints of the inversion.}
+\label{tab:constraints}
+\begin{tabular}{llll}
+\hline\hline
+Term & Eq. & Weight & Scale \\
+\hline
+Solenoidal & \eqref{eq:pdiv} & 0.03 & $\sigma_{\rm B}=0.03$ \\
+Force-free, angle & \eqref{eq:pff} & 0.1 & -- \\
+Force-free, current & \eqref{eq:pff} & 3 & $\sigma_{\rm B}=0.03$ \\
+Smoothness & \eqref{eq:psm} & 1 & 0.05, 0.5\,km\,s$^{-1}$, 50\,G \\
+Small scales & \eqref{eq:pss} & 30 & 0.02, 0.2\,km\,s$^{-1}$, 5\,G \\
+Top & \eqref{eq:ptop} & 1 & 0.01, 0.1\,km\,s$^{-1}$ \\
+Bottom & \eqref{eq:pbot} & 3 & 0.005, 0.1\,km\,s$^{-1}$, 20\,G \\
+\hline
+\end{tabular}
+\tablefoot{Weights relative to the data term normalised to its noise expectation. Scales of the temperature in units of its logarithm.}
+\end{table}
+
+\section{Levenberg--Marquardt iteration of the neural field}\label{app:lm}
+In a pixel-by-pixel inversion, the Levenberg--Marquardt step of pixel $i$ minimises
+\begin{equation}
+ \chi_{i,\rm lin}^2(\boldsymbol a_i^{\rm old}+\Delta\boldsymbol a_i)+\lambda_i\sum_s K_{is}\,\Delta a_{is}^2 ,
+ \label{eq:lmdamp}
+\end{equation}
+with $\chi_{i,\rm lin}^2$ from Eq.~\eqref{eq:invchi} and $K_{is}$ from Eq.~\eqref{eq:invda}, and follows from a small linear system. Equation~\eqref{eq:invobj} is the sum of Eq.~\eqref{eq:lmdamp} over all pixels, plus the constraints. The weights are shared by all pixels, so there is no such linear system for them, and Eq.~\eqref{eq:invobj} is minimised with the Adam optimiser on random subsets of 2048 pixels, without synthesis.
+
+The damping parameter of each pixel is then updated from the ratio $\rho_i$ of the actual to the expected decrease of $\chi_i^2$,
+\begin{equation}
+ \begin{gathered}
+ \rho_i=\frac{\chi_i^2(\boldsymbol a_i^{\rm old})-\chi_i^2(\boldsymbol a_i^{\rm new})}{\chi_i^2(\boldsymbol a_i^{\rm old})-\chi_{i,\rm lin}^2(\boldsymbol a_i^{\rm new})},\\
+ \lambda_i^{\rm new}=\begin{cases}\lambda_i\,\max\bigl[\tfrac13,\,1-(2\rho_i-1)^3\bigr], & \rho_i>0,\\ 2\lambda_i, & \rho_i\le0.\end{cases}
+ \end{gathered}
+ \label{eq:lamupd}
+\end{equation}
+where $\chi_i^2(\boldsymbol a_i^{\rm old})$ and $\chi_i^2(\boldsymbol a_i^{\rm new})$ are computed from the synthesised spectra of the old and the new atmosphere, and $\chi_{i,\rm lin}^2(\boldsymbol a_i^{\rm new})$ is Eq.~\eqref{eq:invchi} for $\Delta\boldsymbol a_i=\boldsymbol a_i^{\rm new}-\boldsymbol a_i^{\rm old}$, the value expected from the response functions. \citet{Nielsen1999} proposed this rule in place of Marquardt's multiplication or division of $\lambda_i$ by a fixed factor. Since $\lambda_i$ changes smoothly with $\rho_i$, it does not oscillate between too large and too small values, and fewer iterations are needed. The rule uses only the one synthesis of each iteration. Choosing $\lambda_i$ by trial values, as in STiC \citep{delaCruz2019} and in the spatially coupled inversion of \citet{delaCruz2019global}, would require a synthesis of the whole field of view for each trial value.
+
+\section{Update of the response functions}\label{app:broyden}
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{figures/rf_update.pdf}
+\caption{Jacobian corrections on the problem of \citet{Rosenbrock1960}, solved by the Levenberg--Marquardt iteration of the inversion with the Jacobian computed exactly in every iteration (black), corrected with Eq.~\eqref{eq:broyden} (Broyden, magenta) and corrected with Eq.~\eqref{eq:msec} (multisecant, orange). Left: iterates on the map of $\chi^2$, from the start $(x,y)=(-1.2,1)$ (circle) to the minimum $(1,1)$ (star). Right: $\chi^2$ against the number of evaluations of the residual. An iteration with the exact Jacobian costs three evaluations, a corrected one costs one.}
+\label{fig:rf_update}
+\end{figure*}
+Computing the exact response functions of all pixels takes as long as several iterations. They are therefore computed exactly at the start, corrected in every iteration with the syntheses that the iteration makes anyway, and recomputed exactly only in the few pixels in which this correction fails. This appendix describes both steps.
+
+\paragraph{Correction from the syntheses.} The response functions of pixel $i$ form a matrix $\mathcal R_i$, with one row per spectral point and one column per parameter of the atmosphere, 450 in all. They describe how the spectrum changes when the atmosphere changes. Every iteration measures such a change. The atmosphere of the pixel changes by $\Delta\boldsymbol a_i$, and the synthesis of the new atmosphere, which the iteration makes anyway, changes the spectrum by $\Delta\boldsymbol I_i$. Strictly, this change reflects the response averaged along the step, but for a small step the response functions should reproduce it,
+\begin{equation}
+ \mathcal R_i^{\rm new}\,\Delta\boldsymbol a_i=\Delta\boldsymbol I_i .
+ \label{eq:secant}
+\end{equation}
+Instead of computing the response functions afresh, we therefore correct the stored ones such that they satisfy Eq.~\eqref{eq:secant}.
+
+The change $\Delta\boldsymbol a_i$ is one direction in the space of the 450 parameters, and Eq.~\eqref{eq:secant} gives the response of the spectrum along this direction only. The method of \citet{Broyden1965} replaces the response of $\mathcal R_i$ along $\Delta\boldsymbol a_i$ by the measured one and leaves the response in all directions orthogonal to $\Delta\boldsymbol a_i$ unchanged,
+\begin{equation}
+ \mathcal R_i^{\rm new}=\mathcal R_i+\frac{\bigl(\Delta\boldsymbol I_i-\mathcal R_i\Delta\boldsymbol a_i\bigr)\,\Delta\boldsymbol a_i^{\trans}}{\Delta\boldsymbol a_i^{\trans}\Delta\boldsymbol a_i}.
+ \label{eq:broyden}
+\end{equation}
+The bracket is the error of the old prediction along $\Delta\boldsymbol a_i$. For any other change $\delta\boldsymbol a$ of the atmosphere, the corrected response functions predict
+\begin{equation}
+ \mathcal R_i^{\rm new}\,\delta\boldsymbol a=\mathcal R_i\,\delta\boldsymbol a+\bigl(\Delta\boldsymbol I_i-\mathcal R_i\Delta\boldsymbol a_i\bigr)\frac{\Delta\boldsymbol a_i^{\trans}\delta\boldsymbol a}{\Delta\boldsymbol a_i^{\trans}\Delta\boldsymbol a_i},
+ \label{eq:broyden_dir}
+\end{equation}
+so that the error is removed in proportion to the projection of $\delta\boldsymbol a$ on $\Delta\boldsymbol a_i$. Of all corrections that satisfy Eq.~\eqref{eq:secant}, this is the smallest one, measured by the sum of the squares of the elements.
+
+The corrections of successive iterations accumulate in $\mathcal R_i$, but each one imposes Eq.~\eqref{eq:secant} only for the latest step. We denote by $\Delta\boldsymbol a_i^{(n)}$ and $\Delta\boldsymbol I_i^{(n)}$ the changes in the $n$-th last iteration. The correction of the previous iteration made the response functions reproduce $\Delta\boldsymbol I_i^{(2)}$ exactly. After the correction of the last iteration, Eq.~\eqref{eq:broyden_dir} gives instead
+\begin{equation}
+ \mathcal R_i^{\rm new}\,\Delta\boldsymbol a_i^{(2)}=\Delta\boldsymbol I_i^{(2)}+\bigl(\Delta\boldsymbol I_i^{(1)}-\mathcal R_i\Delta\boldsymbol a_i^{(1)}\bigr)\frac{\Delta\boldsymbol a_i^{(1)\trans}\Delta\boldsymbol a_i^{(2)}}{\Delta\boldsymbol a_i^{(1)\trans}\Delta\boldsymbol a_i^{(1)}}.
+ \label{eq:interference}
+\end{equation}
+Unless the two steps are orthogonal, the last correction thus spoils the previous one, and successive steps of an inversion usually point in similar directions. We therefore impose the conditions of the last $N_{\rm u}$ iterations together, in the multisecant form of the correction \citep{FangSaad2009}. With the changes of these iterations as the columns of the matrices $\Delta\mathbf A_i$ and $\Delta\mathbf I_i$, the smallest correction that reproduces all of them is
+\begin{equation}
+ \mathcal R_i^{\rm new}=\mathcal R_i+\bigl(\Delta\mathbf I_i-\mathcal R_i\Delta\mathbf A_i\bigr)\bigl(\Delta\mathbf A_i^{\trans}\Delta\mathbf A_i+\mathbf D_i\bigr)^{-1}\Delta\mathbf A_i^{\trans},
+ \label{eq:msec}
+\end{equation}
+which for a single iteration and without $\mathbf D_i$ is Eq.~\eqref{eq:broyden}. The matrix $\Delta\mathbf A_i^{\trans}\Delta\mathbf A_i$ contains the scalar products between the stored steps, and its inverse removes their overlaps. Without $\mathbf D_i$, multiplying Eq.~\eqref{eq:msec} by $\Delta\mathbf A_i$ gives back all stored changes of the spectrum at once, so that no correction spoils another. The result is the same as applying Eq.~\eqref{eq:broyden} to the stored steps one after the other, after orthogonalising them by the Gram--Schmidt procedure \citep{GaySchnabel1978}. Each step then corrects the response functions only in the part of its direction that the steps before it do not cover. More stored iterations give more directions, but the older ones were measured at atmospheres that differ more from the current one. The diagonal matrix $\mathbf D_i$ therefore relaxes the condition of Eq.~\eqref{eq:secant} for the older iterations,
+\begin{equation}
+ D_{i,nn}=0.1\Bigl(\frac{1}{w_n}-1\Bigr)\bigl|\Delta\boldsymbol a_i^{(n)}\bigr|^2,\qquad
+ w_n=0.8^{\,n-1}\exp\Bigl[-\frac12\Bigl(\frac{d_n}{|\Delta\boldsymbol a_i^{(n)}|}\Bigr)^2\Bigr],
+ \label{eq:msecw}
+\end{equation}
+where $d_n$ is the distance of the current atmosphere from the one at which that iteration started, and $w_n$ the weight of the iteration. The weight is one for the last iteration, whose condition is then imposed exactly, and it decreases with the age of the iteration and with the distance $d_n$. The two numbers in Eq.~\eqref{eq:msecw} are choices. The factor per iteration of age should leave the older iterations a substantial but reduced weight, and we chose 0.8. The prefactor of $\mathbf D_i$ sets how strictly the older conditions are imposed. It should be small compared with one, so that the older iterations still correct the response functions, but positive, so that the matrix to invert stays well conditioned when stored directions are nearly parallel, and we chose 0.1. The number of stored iterations is a choice as well. In the inversion of Sect.~\ref{sec:inversion}, we stored four, the oldest of which then has about half the weight of the last one. With these choices, the corrected response functions predicted the next synthesis better than with Eq.~\eqref{eq:broyden} in about three quarters of the pixels.
+
+The Anderson iteration of Sect.~\ref{sec:anderson} corrects a matrix in the same way (Table~\ref{tab:secant}). Inserting the weights of Eq.~\eqref{eq:anderson_gamma} into Eq.~\eqref{eq:anderson_step} gives the step
+\begin{equation}
+ \boldsymbol x_{k+1}-\boldsymbol x_k=\Bigl[\mathbf I-\bigl(\Delta\mathbf X_k+\Delta\mathbf R_k\bigr)\bigl(\Delta\mathbf R_k^{\trans}\Delta\mathbf R_k\bigr)^{-1}\Delta\mathbf R_k^{\trans}\Bigr]\boldsymbol r_k .
+ \label{eq:anderson_matrix}
+\end{equation}
+The matrix in brackets turns the preconditioned residual into the step. Multiplied by $\Delta\mathbf R_k$, it gives $-\Delta\mathbf X_k$, that is, it maps each stored change of the residual to the change of the estimate that removes it. It is Eq.~\eqref{eq:msec} without $\mathbf D_i$, applied to the identity instead of the response functions, with the changes of the residual in the place of the changes of the atmosphere and the negative changes of the estimate in the place of the changes of the spectrum. The Anderson iteration starts from the identity again in every iteration, whereas the inversion keeps its corrected response functions, because the exact ones are expensive.
+
+\begin{table}[!h]
+\centering
+\caption{The two corrections from stored pairs of changes.}
+\label{tab:secant}
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lcc}
+\hline\hline
+ & Response functions & Anderson iteration \\
+\hline
+Matrix & atmosphere to spectrum & residual to step \\
+Maps & $\Delta\mathbf A_i$ to $\Delta\mathbf I_i$ & $\Delta\mathbf R_k$ to $-\Delta\mathbf X_k$ \\
+Starts from & previous response functions & identity \\
+Kept for & all later iterations & one step \\
+\hline
+\end{tabular*}
+\end{table}
+
+\paragraph{Example.} Figure~\ref{fig:rf_update} shows the corrections on a problem with two parameters, $x$ and $y$, and two residuals,
+\begin{equation}
+ f_1=10\,(y-x^2),\qquad f_2=1-x ,
+ \label{eq:rosen}
+\end{equation}
+a standard test of least-squares methods \citep{Rosenbrock1960}. The sum of their squares, the $\chi^2$ of this problem, has its minimum at the end of a narrow, curved valley. The Jacobian of the residuals,
+\begin{equation}
+ \frac{\partial(f_1,f_2)}{\partial(x,y)}=\begin{pmatrix}-20x & 10\\ -1 & 0\end{pmatrix},
+ \label{eq:rosen_jac}
+\end{equation}
+takes the place of the response functions, and it changes along the valley. From the point $(-1.2,1)$, we take Levenberg--Marquardt steps as in the inversion. After each step, the Jacobian is either recomputed exactly, which we count as two evaluations of the residuals, or corrected from the evaluation that the step makes anyway. With the exact Jacobian, the minimum is reached after 26 iterations and 76 evaluations. With Eq.~\eqref{eq:broyden}, it takes 43 iterations of one evaluation. Each correction imposes only the latest step and partly undoes the earlier ones, so the Jacobian lags behind the bend of the valley, and the steps become short. With Eq.~\eqref{eq:msec}, the conditions of the last steps hold together, and the minimum is reached after 26 iterations and 26 evaluations. This run uses the same choices as the inversion.
+
+\paragraph{Exact recomputation.} The correction cannot improve the response to changes of the atmosphere that the pixel has not made in its last iterations. We therefore recompute the response functions of a pixel exactly when the ratio $\rho_i$ of the actual to the expected decrease of $\chi_i^2$ (Eq.~\eqref{eq:lamupd}) was below a quarter in two consecutive iterations, as long as the pixel is not yet fitted to the noise.
+
+\paragraph{Algorithm.} Algorithm~\ref{alg:rf} summarises both steps for one pixel.
+
+\begin{algorithm}[H]
+\caption{Update of the response functions of pixel $i$}\label{alg:rf}
+\begin{algorithmic}[1]
+\Require $\mathcal R_i$, the changes of the last $N_{\rm u}-1$ iterations
+\State synthesise the spectrum of the new atmosphere
+\State $\Delta\boldsymbol a_i$, $\Delta\boldsymbol I_i\gets$ changes of atmosphere and spectrum
+\State $\Delta\mathbf A_i$, $\Delta\mathbf I_i\gets$ the last $N_{\rm u}$ changes as columns
+\State $\mathbf D_i\gets$ Eq.~\eqref{eq:msecw}
+\State $\mathcal R_i\gets$ Eq.~\eqref{eq:msec}
+\If{gain below $\tfrac14$ in the last two iterations}
+  \If{$\chi_i^2$ and the worst data group $>1.5$ times the noise}
+    \State recompute $\mathcal R_i$ exactly \Comment{Sect.~\ref{sec:derivatives}}
+  \EndIf
+\EndIf
+\end{algorithmic}
+\end{algorithm}
+
+\end{appendix}
+\end{document}
