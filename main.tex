@@ -32,7 +32,7 @@ The interpretation of chromospheric observations is challenging because these di
 We aim to develop a very fast and fully differentiable non-LTE synthesis code that accelerates the inversion of chromospheric datasets. The final goal is to be able to afford NLTE inversions of full field-of-view time-series. We also aim to invert whole fields of view into a single three-dimensional model atmosphere.
 }
 {We present a 1.5D non-LTE radiative transfer code for graphics processing units (GPUs) that solves the multi-atom non-LTE problem including partial redistribution effects of scattered photons (PRD) for many columns in parallel and synthesises the emerging full-Stokes vector. The resulting response functions are exact derivatives of the converged non-LTE state. We test its accuracy and speed on a radiative 3D magnetohydrodynamic simulation.}
-{We have inverted synthetic full-Stokes observations that were calculated from a 3D MHD simulation in NLTE. The code converges the atomic populations of multi-atom NLTE PRD problems in tens to hundreds of milliseconds per column on a single GPU. The inverted model atmosphere recovers the thermal structure of the photosphere, the location of the hot chromospheric structures, the geometric height scale and the network magnetic field with its canopy, including the azimuth of the chromospheric transverse field.}
+{We have inverted synthetic full-Stokes observations that were calculated from a 3D MHD simulation in NLTE. The code converges the atomic populations of multi-atom NLTE PRD problems in a few to a few tens of milliseconds per column on a single GPU. The inverted model atmosphere recovers the thermal structure of the photosphere, the location of the hot chromospheric structures, the geometric height scale and the network magnetic field with its canopy, including the azimuth of the chromospheric transverse field.}
 {The code inverts the polarised spectra of a whole field of view into a single three-dimensional model atmosphere and opens the way to coherent three-dimensional models of the solar chromosphere inferred from observations.}
 
 \keywords{radiative transfer -- polarization -- line: formation -- methods: numerical -- Sun: chromosphere -- techniques: spectroscopic}
@@ -193,7 +193,7 @@ a small least-squares problem with one unknown per stored iteration, and the nex
  \boldsymbol x_{k+1}=\boldsymbol x_k+\boldsymbol r_k-(\Delta\mathbf X_k+\Delta\mathbf R_k)\,\boldsymbol\gamma_k .
  \label{eq:anderson_step}
 \end{equation}
-The first two terms are the plain preconditioned step, and the last term corrects it by the extrapolation that the previous iterations suggest. Without stored iterations the method reduces to the plain preconditioned step, and, as shown by \citet{WalkerNi2011}, for a linear problem it is essentially equivalent to GMRES \citep{SaadSchultz1986}, the standard iterative method for large linear systems. Since the least-squares problem is small, each iteration still costs a single evaluation of $\boldsymbol F$. Both methods need to know how the residual changes when the estimate changes. GMRES computes this with products of $\mathbf J$ with vectors, and has to compute it again after every Newton step. The Anderson iteration reads it from the residuals of its previous iterations, at no additional cost. On the test columns of Sect.~\ref{sec:conv}, the Anderson iteration needed about six times fewer evaluations of $\boldsymbol F$ than the damped Newton iteration alone for \ion{Ca}{ii} and about eleven times fewer for \ion{Mg}{ii}, and its computing time was shorter by factors of 1.7 and 4.8 (Table~\ref{tab:andnk}). We store the last 15 iterations and limit the largest component of each step, because with only a few stored iterations the extrapolation can suggest very large steps.
+The first two terms are the plain preconditioned step, and the last term corrects it by the extrapolation that the previous iterations suggest. Without stored iterations the method reduces to the plain preconditioned step, and, as shown by \citet{WalkerNi2011}, for a linear problem it is essentially equivalent to GMRES \citep{SaadSchultz1986}, the standard iterative method for large linear systems. Since the least-squares problem is small, each iteration still costs a single evaluation of $\boldsymbol F$. Both methods need to know how the residual changes when the estimate changes. GMRES computes this with products of $\mathbf J$ with vectors, and has to compute it again after every Newton step. The Anderson iteration reads it from the residuals of its previous iterations, at no additional cost. On the test columns of Sect.~\ref{sec:conv}, the Anderson iteration needed about six times fewer evaluations of $\boldsymbol F$ than the damped Newton iteration alone for \ion{Ca}{ii} and about eleven times fewer for \ion{Mg}{ii}, and its computing time was shorter by factors of about 9 and 8 (Table~\ref{tab:andnk}). We store the last 15 iterations and limit the largest component of each step, because with only a few stored iterations the extrapolation can suggest very large steps.
 
 \begin{table}[!t]
 \centering
@@ -204,8 +204,8 @@ The first two terms are the plain preconditioned step, and the last term correct
  & \multicolumn{2}{c}{Evaluations of $\boldsymbol F$} & \multicolumn{2}{c}{Time per column} \\
  & Anderson & Newton & Anderson & Newton \\
 \hline
-\ion{Ca}{ii} & 26 & 147 & 0.14\,s & 0.24\,s \\
-\ion{Mg}{ii} & 41 & 448 & 0.24\,s & 1.14\,s \\
+\ion{Ca}{ii} & 23 & 143 & 8\,ms & 70\,ms \\
+\ion{Mg}{ii} & 40 & 444 & 70\,ms & 540\,ms \\
 \hline
 \end{tabular*}
 \end{table}
@@ -256,9 +256,9 @@ Our code was validated with an inversion of synthetic spectra originating from s
 \subsection{Convergence and computing time}\label{sec:conv}
 All results of this subsection are for a tolerance of $10^{-4}$ in the logarithm of the populations, and all iterations start from the approximate solution of Sect.~\ref{sec:start}.
 
-Figure~\ref{fig:convergence} shows the convergence of the solver for 150 columns with 100 depth points. Of these, 90\% reached the tolerance within 39 iterations for \ion{Ca}{ii} and within 47 for \ion{Mg}{ii}. None of them required the Newton method, and in the $300\times300$ field of view of Sect.~\ref{sec:inversion} only a single column had to be solved a second time.
+Figure~\ref{fig:convergence} shows the convergence of the solver for 150 columns with 100 depth points. Of these, 90\% reached the tolerance within 28 iterations for \ion{Ca}{ii} and within 51 for \ion{Mg}{ii}. Only one \ion{Mg}{ii} column required the Newton method, and in the $300\times300$ field of view of Sect.~\ref{sec:inversion} only a single column had to be solved a second time.
 
-Table~\ref{tab:time} gives the computing times. Statistical equilibrium alone takes about 50\,ms per column for \ion{Ca}{ii} and 175\,ms for \ion{Mg}{ii}, which requires more than twice as many frequencies. The other two entries are the times for all $300\times300$ columns of the field of view of Sect.~\ref{sec:inversion}. Its polarised spectra are synthesised in 28\,min on two GPUs. The response functions of these spectra to the temperature, the velocity and the magnetic field at all 90 depth points of a column, including the change of the populations, take about 0.3\,s per column on two GPUs, 8\,h for the whole field of view, which is about 18 times the cost of the spectra for 450 parameters per column.
+Table~\ref{tab:time} gives the computing times. Statistical equilibrium alone takes about 7\,ms per column for \ion{Ca}{ii} and 31\,ms for \ion{Mg}{ii}, which requires more than twice as many frequencies. The other two entries are the times for all $300\times300$ columns of the field of view of Sect.~\ref{sec:inversion}. Its polarised spectra are synthesised in 7.5\,min on two GPUs. The response functions of these spectra to the temperature, the velocity and the magnetic field at all 90 depth points of a column, including the change of the populations, take about 0.05\,s per column on two GPUs, 70\,min for the whole field of view, which is about 9 times the cost of the spectra for 450 parameters per column.
 
 \begin{figure}[!hb]
 \centering
@@ -275,10 +275,10 @@ Table~\ref{tab:time} gives the computing times. Statistical equilibrium alone ta
 \hline\hline
 Task & Columns & GPUs & Time per column \\
 \hline
-\ion{Ca}{ii} populations & 150 & 1 & 50\,ms \\
-\ion{Mg}{ii} populations & 150 & 1 & 175\,ms \\
-Spectra & 90\,000 & 2 & 18\,ms \\
-Response functions & 90\,000 & 2 & 0.32\,s \\
+\ion{Ca}{ii} populations & 150 & 1 & 6.7\,ms \\
+\ion{Mg}{ii} populations & 150 & 1 & 31\,ms \\
+Spectra & 90\,000 & 2 & 5.0\,ms \\
+Response functions & 90\,000 & 2 & 46\,ms \\
 \hline
 \end{tabular}
 \tablefoot{Time per column: total time divided by the number of columns. Populations: statistical equilibrium of the model atom alone, 100 depth points. Spectra: the full Stokes vector of \ion{Ca}{ii} H, \ion{Ca}{ii} 8542\,\AA{} and \ion{Fe}{i} 6173\,\AA{}, with \ion{Ca}{ii} in non-LTE, 90 depth points. Response functions: to the temperature, the line-of-sight velocity and the three components of the magnetic field at every depth point, including the change of the populations, together with the spectra. Spectra and response functions: the whole field of view of Sect.~\ref{sec:inversion}.}
@@ -353,7 +353,7 @@ The inversion is a Levenberg--Marquardt iteration (Algorithm~\ref{alg:inv}). Sin
 \EndFor
 \end{algorithmic}
 \end{algorithm}
-A Levenberg--Marquardt inversion recomputes the response functions in every iteration. However, calculating a fresh set of response functions is very costly. On two RTX\,5090 GPUs, it takes about 8\,h, against half an hour for the synthesis (Table~\ref{tab:time}). We therefore compute them exactly only at the start, and afterwards correct them with the spectra synthesised in each iteration, recomputing them exactly only where the correction fails (Appendix~\ref{app:broyden}). This exact computation was needed on average only for 2\% of the pixels, and an iteration with this approach took about 50\,min.
+A Levenberg--Marquardt inversion recomputes the response functions in every iteration. However, calculating a fresh set of response functions is very costly. On two RTX\,5090 GPUs, it takes about 70\,min, against 7.5\,min for the synthesis (Table~\ref{tab:time}). We therefore compute them exactly only at the start, and afterwards correct them with the spectra synthesised in each iteration, recomputing them exactly only where the correction fails (Appendix~\ref{app:broyden}). This exact computation was needed on average only for 2\% of the pixels, and an iteration with this approach took about 16\,min.
 
 \begin{figure*}[!t]
 \centering
@@ -400,7 +400,7 @@ The inversion determines the atmosphere as a function of column mass. The geomet
 
 \section{Discussion and conclusions}\label{sec:discussion}
 
-We have implemented a 1.5D non-LTE radiative transfer code for GPUs that solves multi-atom NLTE problems, including PRD effects, synthesises the Zeeman-induced full-Stokes vector and computes the exact response functions of the emergent spectrum. It converges the atomic populations of a column in tens to hundreds of milliseconds, so that every pixel of a large field of view can be synthesised in non-LTE and its response functions computed exactly.
+We have implemented a 1.5D non-LTE radiative transfer code for GPUs that solves multi-atom NLTE problems, including PRD effects, synthesises the Zeeman-induced full-Stokes vector and computes the exact response functions of the emergent spectrum. It converges the atomic populations of a column in a few to a few tens of milliseconds, so that every pixel of a large field of view can be synthesised in non-LTE and its response functions computed exactly.
 
 To validate this code, we inverted a synthetic full-Stokes observation of an enhanced-network region of a 3D MHD simulation into a single three-dimensional model atmosphere, in which the temperature, the velocity, the vector magnetic field and the geometric heights are continuous functions of position. The inverted model recovers the thermal structure of the photosphere, the hot chromospheric structures, the geometric height scale and the magnetic field of the network from the photosphere into the chromosphere, with its canopy and the azimuth of the transverse field.
 
